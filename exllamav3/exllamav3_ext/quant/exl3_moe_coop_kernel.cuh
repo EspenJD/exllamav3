@@ -43,7 +43,7 @@ template <bool WIDE> constexpr int tile_wk() { return WK / tile_wn<WIDE>(); }  /
 template <bool WIDE> constexpr int tile_cols() { return tile_wn<WIDE>() * COLS; }
 template <bool WIDE> constexpr int tile_gpc() { return tile_cols<WIDE>() >= 128 ? 1 : 128 / tile_cols<WIDE>(); }  // block groups per 128-chunk
 template <bool WIDE> constexpr int tile_cpb() { return tile_cols<WIDE>() >= 128 ? tile_cols<WIDE>() / 128 : 1; }  // 128-chunks per block
-constexpr int MAX_SLOTS = 512;                  // MAX_BSZN * top_k bound (bsz <= 16, top_k <= 32)
+constexpr int MAX_SLOTS = 1024;                  // MAX_BSZN * top_k bound (bsz <= 16, top_k <= 32)
 constexpr int STAGE_WORDS = WNT * 8 * 8;        // words per warp per k-slice at 8 bpw
 constexpr float R_SCALE = 0.088388347648f;      // 1/sqrt(128)
 
@@ -240,65 +240,72 @@ __device__ __forceinline__ void build_runs
     int* run_start = p.runs + 2;
     int* order = p.runs + 2 + p.slots_max + 1;
 
-    // Routing of every slot: local expert or -1 when inactive
-    if (t < slots)
+    // Routing of every slot: local expert or -1 when inactive (supports up to MAX_SLOTS = 1024)
+    for (int i = t; i < slots; i += THREADS)
     {
-        const SlotInfo si = slot_info(p, t);
-        sh_local[t] = si.active ? (int16_t) si.local : (int16_t) -1;
+        const SlotInfo si = slot_info(p, i);
+        sh_local[i] = si.active ? (int16_t) si.local : (int16_t) -1;
     }
     if (t == 0) sh_res[0] = 0;
     __syncthreads();
 
     // Rank of every active slot by (expert, slot)
-    const int my_e = t < slots ? sh_local[t] : -1;
-    if (my_e >= 0)
+    for (int i = t; i < slots; i += THREADS)
     {
-        const int key = (my_e << 9) | t;
-        int rank = 0;
-        for (int u = 0; u < slots; ++u)
+        const int my_e = sh_local[i];
+        if (my_e >= 0)
         {
-            const int eu = sh_local[u];
-            rank += (eu >= 0 && ((eu << 9) | u) < key) ? 1 : 0;
+            const int key = (my_e << 10) | i;
+            int rank = 0;
+            for (int u = 0; u < slots; ++u)
+            {
+                const int eu = sh_local[u];
+                rank += (eu >= 0 && ((eu << 10) | u) < key) ? 1 : 0;
+            }
+            sh_order[rank] = (int16_t) i;
+            atomicMax(sh_res, rank + 1);     // active slot count
         }
-        sh_order[rank] = (int16_t) t;
-        atomicMax(sh_res, rank + 1);     // active slot count
     }
     __syncthreads();
     const int n_active = sh_res[0];
 
-    // Run starts: a new expert, or ROWS slots into the same expert (first index of an expert =
-    // number of active slots with a smaller expert)
-    int is_start = 0;
-    if (t < n_active)
+    // Run starts: a new expert, or ROWS slots into the same expert (chunked by THREADS = 512)
+    int total_runs = 0;
+    for (int pass = 0; pass < n_active; pass += THREADS)
     {
-        const int e_t = sh_local[sh_order[t]];
-        int first = 0;
-        for (int u = 0; u < slots; ++u)
+        const int i = pass + t;
+        int is_start = 0;
+        if (i < n_active)
         {
-            const int eu = sh_local[u];
-            first += (eu >= 0 && eu < e_t) ? 1 : 0;
+            const int e_t = sh_local[sh_order[i]];
+            int first = 0;
+            for (int u = 0; u < slots; ++u)
+            {
+                const int eu = sh_local[u];
+                first += (eu >= 0 && eu < e_t) ? 1 : 0;
+            }
+            is_start = (i == 0 || sh_local[sh_order[i - 1]] != e_t || (i - first) % ROWS == 0) ? 1 : 0;
+            order[i] = sh_order[i];
         }
-        is_start = (t == 0 || sh_local[sh_order[t - 1]] != e_t || (t - first) % ROWS == 0) ? 1 : 0;
-        order[t] = sh_order[t];
+        int v = is_start;
+        #pragma unroll
+        for (int o = 1; o < 32; o <<= 1)
+        {
+            int n = __shfl_up_sync(0xffffffffu, v, o);
+            if (lane >= o) v += n;
+        }
+        if (lane == 31) sh_scan[warp] = v;
+        __syncthreads();
+        int base = 0, pass_runs = 0;
+        for (int w = 0; w < WK; ++w)
+        {
+            if (w < warp) base += sh_scan[w];
+            pass_runs += sh_scan[w];
+        }
+        if (is_start) run_start[total_runs + base + v - is_start] = i;
+        total_runs += pass_runs;
+        __syncthreads();
     }
-    // Exclusive prefix count of run starts over the block (warp scan + warp totals)
-    int v = is_start;
-    #pragma unroll
-    for (int o = 1; o < 32; o <<= 1)
-    {
-        int n = __shfl_up_sync(0xffffffffu, v, o);
-        if (lane >= o) v += n;
-    }
-    if (lane == 31) sh_scan[warp] = v;
-    __syncthreads();
-    int base = 0, total_runs = 0;
-    for (int w = 0; w < WK; ++w)
-    {
-        if (w < warp) base += sh_scan[w];
-        total_runs += sh_scan[w];
-    }
-    const int run_id = base + v - is_start;
-    if (is_start) run_start[run_id] = t;
     if (t == 0)
     {
         run_start[total_runs] = n_active;

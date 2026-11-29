@@ -307,7 +307,7 @@ MoeCoopParams exl3_moe_coop_prepare
     check_scratch(act_out, p.I);
     check_scratch(d_out, p.Ho);
     TORCH_CHECK(out.dim() >= 2 && out.stride(-1) == 1, "exl3_moe_coop: out shape");
-    TORCH_CHECK(slots_max >= 1 && slots_max <= 512, "exl3_moe_coop: scratch must hold 1..512 slots");
+    TORCH_CHECK(slots_max >= 1 && slots_max <= 1024, "exl3_moe_coop: scratch must hold 1..1024 slots");
 
     // Counters: the gate/up stage's block covers every slot the scratch can hold, the down
     // stage's every token row the output can hold
