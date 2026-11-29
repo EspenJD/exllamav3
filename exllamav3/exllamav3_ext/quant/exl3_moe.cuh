@@ -4,6 +4,7 @@
 #include "../graph.cuh"
 
 int exl3_moe_max_concurrency(int device);
+int exl3_moe_locks_ints();
 
 void exl3_moe
 (
@@ -47,7 +48,8 @@ void exl3_moe
     const c10::optional<at::Tensor>& fused_base,
     const int count_lo,
     const int count_hi,
-    const int m_tile
+    const int m_tile,
+    const c10::optional<at::Tensor>& locks_buf = c10::nullopt
 );
 
 void exl3_moe_gather

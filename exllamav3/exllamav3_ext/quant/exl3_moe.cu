@@ -257,6 +257,11 @@ inputs:
         unknown (defaults to MOE_SMS_PER_EXPERT-wide groups at max concurrency)
 */
 
+int exl3_moe_locks_ints()
+{
+    return (int)(MAX_TILES_C + MAX_BARRIERS * 2 + MOE_SCHED_INTS);
+}
+
 void exl3_moe
 (
     const at::Tensor& hidden_state,
@@ -299,7 +304,8 @@ void exl3_moe
     const c10::optional<at::Tensor>& fused_base,
     const int count_lo,
     const int count_hi,
-    const int m_tile
+    const int m_tile,
+    const c10::optional<at::Tensor>& locks_buf
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
@@ -408,7 +414,15 @@ void exl3_moe
     cudaGetDevice(&device);
     int num_sms = DevCtx::instance().get_num_sms(device);
     int cc = DevCtx::instance().get_cc(device);
-    int* locks = DevCtx::instance().get_locks(device);
+    int* locks = nullptr;
+    if (locks_buf.has_value())
+    {
+        TORCH_CHECK_DTYPE(locks_buf.value(), kInt);
+        TORCH_CHECK(locks_buf.value().is_contiguous() && locks_buf.value().numel() >= exl3_moe_locks_ints(), "exl3_moe: locks_buf too small");
+        locks = (int*) locks_buf.value().data_ptr();
+    }
+    else
+        locks = DevCtx::instance().get_locks(device);
     // Every MoE instantiation fits in 44 KB (TILESIZE_N caps at 256, unlike the GEMM's 512),
     // so clamping the request to the device limit never excludes a shape here; it only stops
     // Turing's 64 KB cap from rejecting the fixed 90 KB ask.
