@@ -100,8 +100,29 @@ static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device
     return std::max(1, std::min(std::min(want, kcap), max_split));
 }
 
+// EXL3_MOE_COOP_KSPLIT_B forces kernel B's k-split only (testing; capped by the partial buffer)
+static int moe_coop_forced_ksplit_b()
+{
+    static int forced = -2;
+    if (forced == -2)
+    {
+        const char* env = std::getenv("EXL3_MOE_COOP_KSPLIT_B");
+        forced = env ? atoi(env) : 0;
+    }
+    return forced;
+}
+
+// EXL3_MOE_COOP_KSPLIT set: the per-model kernel B k-split (ksplit_b_pref) stands aside
+static bool moe_coop_ksplit_forced()
+{
+    static const bool f = [] { const char* e = std::getenv("EXL3_MOE_COOP_KSPLIT"); return e && atoi(e) > 0; }();
+    return f;
+}
+
 // Tile geometry per stage: the wide (128-column, 4-way k-split) tile for long k, the narrow one
-// otherwise. EXL3_MOE_COOP_WIDE = 0 / 1 forces one geometry for every stage (testing)
+// otherwise. A model can fix the geometry per stage (MoeCoopParams::tile_a / tile_b, set by
+// BC_BlockSparseMLP::set_coop_wide). EXL3_MOE_COOP_WIDE = 0 / 1 forces one geometry for every
+// stage and wins over both (testing)
 static int moe_coop_wide_mode()
 {
     static int mode = -2;
@@ -113,12 +134,26 @@ static int moe_coop_wide_mode()
     return mode;
 }
 
-static bool moe_coop_pick_wide(int kslices, int slots, int device)
+static bool moe_coop_pick_wide(int kslices, int slots, int n_out, int nproj, int device, int tile)
 {
     const int mode = moe_coop_wide_mode();
     if (mode >= 0) return mode != 0;
+    if (tile == 1 || tile == 2) return tile == 2;
     if (DevCtx::instance().get_cc(device) < CC_BLACKWELL) return true;
+    // On SM120, wide (128-col, WKK=4) eliminates 4x block-reduction/atomic/spin overhead and gives 4x
+    // more k-slices per warp whenever the wide grid already fills >= 1.5 waves across the device SMs.
+    const int sms = DevCtx::instance().get_num_sms(device);
+    const int wide_blocks = slots * nproj * (n_out / 128);
+    if (2 * wide_blocks >= 3 * sms) return true;
     return kslices >= 256 || (kslices >= 128 && slots >= 32);
+}
+
+// Kernel B as a programmatic dependent launch (Hopper and newer; EXL3_MOE_COOP_PDL=0 turns it off)
+static bool moe_coop_pdl(int device)
+{
+    static const int env = [] { const char* e = std::getenv("EXL3_MOE_COOP_PDL"); return e && *e ? atoi(e) : -1; }();
+    if (env == 0) return false;
+    return DevCtx::instance().get_cc(device) >= CC_HOPPER;
 }
 
 // Dynamic shared memory above the 48 KB default needs an opt-in per kernel (once per process)
@@ -149,8 +184,8 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     const int nproj = p.gated ? 2 : 1;
     p.a_global = p.bsz > 1;
 
-    const bool wide_a = moe_coop_pick_wide(p.Hi / 16, slots, device);
-    const bool wide_b = moe_coop_pick_wide(p.I / 16, slots, device);
+    const bool wide_a = moe_coop_pick_wide(p.Hi / 16, slots, p.I, nproj, device, p.tile_a);
+    const bool wide_b = moe_coop_pick_wide(p.I / 16, slots, p.Ho, 1, device, p.tile_b);
     MoeCoopKernel ka = moe_coop_kernel_a(K_gu, cb, p.Hi, wide_a);
     MoeCoopKernel kb = moe_coop_kernel_b(K_d, cb, wide_b);
     moe_coop_smem_optin(ka.kernel, ka.smem);
@@ -161,6 +196,11 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     const int max_split = std::max(1, p.slots_max / slots);
     p.ksplit_a = moe_coop_pick_ksplit(base_a, p.Hi / 16, max_split, device);
     p.ksplit_b = moe_coop_pick_ksplit(base_b, p.I / 16, max_split, device);
+    // The per-model split covers kernel B grids of 1 to 1.5 waves; under one wave the rule's split stays
+    const int sms = DevCtx::instance().get_num_sms(device);
+    if (p.ksplit_b_pref > 1 && !moe_coop_ksplit_forced() && base_b >= sms && 2 * base_b < 3 * sms)
+        p.ksplit_b = std::min(p.ksplit_b_pref, max_split);
+    if (moe_coop_forced_ksplit_b() > 0) p.ksplit_b = std::min(moe_coop_forced_ksplit_b(), max_split);
     const int grid_a = base_a * p.ksplit_a;
     const int grid_b = base_b * p.ksplit_b;
 
@@ -172,7 +212,33 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
         exl3_moe_coop_ns::exl3_moe_coop_rot_kernel<<<rot_grid, MOE_COOP_THREADS, 0, stream>>>(p);
     }
     cuda_check(cudaLaunchKernel(ka.kernel, dim3(grid_a), dim3(MOE_COOP_THREADS), args, ka.smem, stream));
-    cuda_check(cudaLaunchKernel(kb.kernel, dim3(grid_b), dim3(MOE_COOP_THREADS), args, kb.smem, stream));
+    cudaError_t err_b;
+    if (moe_coop_pdl(device))
+    {
+        // Programmatic dependent launch: kernel B may start once every kernel A block has started,
+        // so its blocks fill the SMs that A's last wave leaves idle. Each B block waits for its
+        // slots' act_out (p.rdy), so the math and its order are unchanged
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3(grid_b);
+        cfg.blockDim = dim3(MOE_COOP_THREADS);
+        cfg.dynamicSmemBytes = kb.smem;
+        cfg.stream = stream;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        err_b = cudaLaunchKernelExC(&cfg, kb.kernel, args);
+    }
+    else
+        err_b = cudaLaunchKernel(kb.kernel, dim3(grid_b), dim3(MOE_COOP_THREADS), args, kb.smem, stream);
+    if (err_b != cudaSuccess)
+    {
+        // Kernel A ran without its consumer: clear the counters it left (rdy), so the next call
+        // starts from zero (the counters reset themselves only through kernel B)
+        cudaMemsetAsync(p.ctr_a, 0, sizeof(int) * exl3_moe_coop_ctr_len(p.slots_max, p.rows_max, p.I, p.Ho), stream);
+        cuda_check(err_b);
+    }
     cuda_check(cudaPeekAtLastError());
 }
 
@@ -241,7 +307,7 @@ MoeCoopParams exl3_moe_coop_prepare
     check_scratch(act_out, p.I);
     check_scratch(d_out, p.Ho);
     TORCH_CHECK(out.dim() >= 2 && out.stride(-1) == 1, "exl3_moe_coop: out shape");
-    TORCH_CHECK(slots_max >= 1 && slots_max <= 256, "exl3_moe_coop: scratch must hold 1..256 slots");
+    TORCH_CHECK(slots_max >= 1 && slots_max <= 512, "exl3_moe_coop: scratch must hold 1..512 slots");
 
     // Counters: the gate/up stage's block covers every slot the scratch can hold, the down
     // stage's every token row the output can hold
@@ -253,6 +319,8 @@ MoeCoopParams exl3_moe_coop_prepare
     p.ctr_a = (int*) ctr.data_ptr();
     p.ctr_b = p.ctr_a + p.ctr_a_len;
     p.runs = p.ctr_b + p.ctr_b_len;
+    p.rdy = p.runs + 2 + (slots_max + 1) + slots_max;
+    p.seen = p.rdy + slots_max;
     p.rows_max = rows_max;
 
     p.g_trellis = (const int64_t*) g_trellis.data_ptr();

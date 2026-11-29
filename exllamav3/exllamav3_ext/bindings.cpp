@@ -10,6 +10,7 @@
 
 #include "norm.cuh"
 #include "hgemm.cuh"
+#include "hgemv.cuh"
 #include "turing/fa75.cuh"
 #include "rope.cuh"
 #include "activation.cuh"
@@ -42,6 +43,8 @@
 #include "generator/sampling_extra.cuh"
 #include "generator/gumbel.cuh"
 #include "generator/sampling_fused.cuh"
+#include "generator/gumbel_rows.cuh"
+#include "generator/hgemv_gumbel.cuh"
 #include "generator/rep_pen.cuh"
 #include "generator/dry.cuh"
 #include "moe_unswizzle.cuh"
@@ -56,6 +59,9 @@
 #include "parallel/barrier.cuh"
 #include "parallel/gather.cuh"
 #include "parallel/all_reduce.cuh"
+#if !defined(USE_ROCM)
+#include "parallel/p2p_all_reduce.cuh"
+#endif
 
 #include "libtorch/gated_delta_net.h"
 #include "libtorch/attention.h"
@@ -168,6 +174,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("pg_all_reduce_cpu", &pg_all_reduce_cpu, "pg_all_reduce_cpu");
     m.def("run_cpu_reduce_jobs", &run_cpu_reduce_jobs, "run_cpu_reduce_jobs");
     m.def("end_cpu_reduce_jobs", &end_cpu_reduce_jobs, "end_cpu_reduce_jobs");
+#if !defined(USE_ROCM)
+    m.attr("P2P_DECODE_SLOT_BYTES") = P2P_DECODE_SLOT_BYTES;
+    m.attr("P2P_DMA_MAX_BYTES") = P2P_DMA_MAX_BYTES;
+    m.def("p2p_init", &p2p_init, "p2p_init");
+    m.def("p2p_attach", &p2p_attach, "p2p_attach");
+    m.def("p2p_detach", &p2p_detach, "p2p_detach");
+    m.def("p2p_free", &p2p_free, "p2p_free");
+    m.def("p2p_timed_out", &p2p_timed_out, "p2p_timed_out");
+    m.def("cuda_stream_create_nonpooled", &cuda_stream_create_nonpooled, "cuda_stream_create_nonpooled");
+    m.def("cuda_stream_destroy_nonpooled", &cuda_stream_destroy_nonpooled, "cuda_stream_destroy_nonpooled");
+    m.def("p2p_all_reduce_f16", &p2p_all_reduce_f16, "p2p_all_reduce_f16",
+          py::arg("ctx"), py::arg("h_f16"), py::arg("contrib") = true, py::arg("dma_pieces") = 0);
+    m.def("p2p_fp16_all_reduce_f32", &p2p_fp16_all_reduce_f32, "p2p_fp16_all_reduce_f32",
+          py::arg("ctx"), py::arg("y_f32"), py::arg("out_f32"), py::arg("contrib") = true, py::arg("dma_pieces") = 0);
+    m.def("p2p_fp16_all_reduce_rmsnorm", &p2p_fp16_all_reduce_rmsnorm, "p2p_fp16_all_reduce_rmsnorm",
+          py::arg("ctx"), py::arg("y_f32"), py::arg("weight"), py::arg("out_f32"),
+          py::arg("epsilon"), py::arg("constant_bias"), py::arg("constant_scale"), py::arg("contrib") = true);
+#endif
 
     m.def("quantize_tiles", &quantize_tiles, "quantize_tiles");
     m.def("quantize_tiles_scratch", &quantize_tiles_scratch, "quantize_tiles_scratch");
@@ -194,6 +218,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("g_get_cc", &g_get_cc, "g_get_cc");
     m.def("g_get_num_sms", &g_get_num_sms, "g_get_num_sms");
     m.def("g_get_smem_max", &g_get_smem_max, "g_get_smem_max");
+    m.def("set_stream_cublas_ws", &set_stream_cublas_ws, "set_stream_cublas_ws");
     m.def("exl3_gemv_int8_max_k", &exl3_gemv_int8_max_k, "exl3_gemv_int8_max_k");
     m.def("exl3_moe_cpu_make_layer", &exl3_moe_cpu_make_layer, "exl3_moe_cpu_make_layer");
     m.def("exl3_moe_cpu_free_layer", &exl3_moe_cpu_free_layer, "exl3_moe_cpu_free_layer");
@@ -226,6 +251,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("num_tokens") = 1, py::arg("size_n_list") = py::none(), py::arg("c_ptrs") = py::none(),
           py::arg("n_stride_list") = py::none(), py::arg("had_src_list") = py::none(), py::arg("num_had_src") = 0);
     m.def("hgemm", &hgemm, "hgemm");
+    m.def("hgemv_small", &hgemv_small, "hgemv_small");
+    m.def("hgemv_small_multi", &hgemv_small_multi, "hgemv_small_multi");
+    m.def("hgemv_small_multi_norm", &hgemv_small_multi_norm, "hgemv_small_multi_norm");
     m.def("hgemm_batched", &hgemm_batched, "hgemm_batched");
     m.def("hgemm_recon", &hgemm_recon, "hgemm_recon");
 #if !defined(USE_ROCM)
@@ -288,6 +316,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gumbel_noise_f32", &gumbel_noise_f32, "gumbel_noise_f32");
     m.def("gumbel_noise_log", &gumbel_noise_log, "gumbel_noise_log");
     m.def("fused_sampler", &fused_sampler, "fused_sampler");
+    m.def("gumbel_argmax_rows", &gumbel_argmax_rows, "gumbel_argmax_rows",
+          py::arg("logits"), py::arg("inv_temp"), py::arg("seeds"), py::arg("flag"),
+          py::arg("ws"), py::arg("out"), py::arg("size"), py::arg("cols") = c10::nullopt);
+#if !defined(USE_ROCM)
+    m.def("hgemv_gumbel_argmax", &hgemv_gumbel_argmax, "hgemv_gumbel_argmax",
+          py::arg("x"), py::arg("w"), py::arg("inv_temp"), py::arg("seeds"),
+          py::arg("flag"), py::arg("ws"), py::arg("out"), py::arg("vocab_size"), py::arg("vocab_offset") = 0);
+    m.def("hgemv_gumbel_tp2_create", &hgemv_gumbel_tp2_create, "hgemv_gumbel_tp2_create");
+    m.def("hgemv_gumbel_tp2_destroy", &hgemv_gumbel_tp2_destroy, "hgemv_gumbel_tp2_destroy");
+    m.def("hgemv_gumbel_argmax_tp2", &hgemv_gumbel_argmax_tp2, "hgemv_gumbel_argmax_tp2",
+          py::arg("handle"), py::arg("x1"), py::arg("w0"), py::arg("w1"),
+          py::arg("inv_temp1"), py::arg("seeds1"), py::arg("flag1"),
+          py::arg("out1"), py::arg("vocab_size"));
+#endif
     m.def("apply_logit_bitmask", &apply_logit_bitmask, "apply_logit_bitmask");
     m.attr("FUSED_SAMPLER_MAX_BLOCKS") = FUSED_SAMPLER_MAX_BLOCKS;
     m.attr("FUSED_SAMPLER_HIST_STRIDE") = FUSED_SAMPLER_HIST_STRIDE;

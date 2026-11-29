@@ -35,6 +35,25 @@ from ..util import profile_opt
 # (launch-all-samplers, one pinned stage, one synchronize) path
 _NO_BATCH_READBACK = False
 
+
+def _rows_draw_in_order(job) -> bool:
+    """Every verify row of the job calls its sampler once, in row order, with the next job.rng draw,
+    and no row's input depends on an earlier row's token: one sequence, no forced ids (a forced
+    token draws no seed), no active or armed filter, no sampler that reads past ids, no
+    banned-string checkpoint, past min_new_tokens. The verify's batched pass (all rows launched
+    before any is read) needs it, and so do coupled drafts: a draft may use only the seed of the
+    verify row that checks it, else the emitted token at a later row is biased toward the draft
+    (Fable, hy4-dfly2-p6-gates-fable.md 1.2). One predicate for both, so they cannot drift"""
+    return (
+        len(job.sequences) == 1
+        and job.checkpoint is None
+        and job.forced_ids is None
+        and job.new_tokens >= job.min_new_tokens
+        and not any(f.is_active or f.trigger_token is not None for f in job.filters)
+        and not job.sampler.reqs_past_ids
+    )
+
+
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
@@ -76,6 +95,8 @@ class Generator:
         hybrid_draft_tokens: int = 0,
         draft_max_rows: int = 0,
         sparse_draft_head: int = 0,
+        prefill_policy: str | None = None,
+        prefill_max_skips: int = 8,
         **kwargs
     ):
         """
@@ -273,6 +294,9 @@ class Generator:
                 "Must supply cache for draft model"
             assert draft_cache.max_num_tokens == cache.max_num_tokens, \
                 "Cache and draft cache must be same size"
+            # Defrag rotates the pages of both caches: one cache under both names turns twice
+            assert draft_cache is not cache or not draft_model.caps.get("draft_uses_target_cache"), \
+                "A drafter that reads the target cache takes an empty Cache(draft_model) as draft_cache"
             if draft_model.caps.get("recurrent_states"):
                 # An autoregressive drafter with recurrent layers drafts through a token-by-token
                 # speculative pass on its own state pool (iterate_draftmodel_gen); a DFlash-family
@@ -326,6 +350,13 @@ class Generator:
         self.prefill_cooldown = prefill_cooldown
         self.prefill_cooldown_left = 0
         self.prefill_rotation = 0
+        pp = prefill_policy if prefill_policy is not None else (os.environ.get("EXL3_PREFILL_POLICY") or "round_robin")
+        if pp not in ("srpt", "fifo", "round_robin"):
+            raise ValueError(f"prefill_policy must be srpt, fifo or round_robin, got {pp!r}")
+        self.prefill_policy = pp
+        if prefill_max_skips < 1:
+            raise ValueError(f"prefill_max_skips must be >= 1, got {prefill_max_skips!r}")
+        self.prefill_max_skips = int(prefill_max_skips)
 
         # Job queues
         self.job_serial = 0
@@ -467,18 +498,23 @@ class Generator:
         # leaving the calibrator inert
         self.draft_calibrator = None
         self._draft_conf_round = None
+        # Coupled drafts (_draft_coupling): ids of the jobs flagged in this round, and how often the
+        # verify found such a job whose rows no longer draw in order (must stay 0)
+        self._coupled_jobs = None
+        self.draft_coupled_guard = 0
         if self.dynamic_draft and self.draft_model is not None:
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
-        # Sparse drafting head over a frequency-selected vocabulary subset (layer-split mode only)
+        # Sparse drafting head over a frequency-selected vocabulary subset (layer-split, or TP when
+        # the drafter provides its output-rank linear via sparse_head_linear())
         self.sparse_head = None
         self._sparse_flag = False
-        if sparse_draft_head and self.draft_model is not None and not model.loaded_tp:
+        own_sh = getattr(self.draft_model, "sparse_head_linear", None) if self.draft_model is not None else None
+        if sparse_draft_head and self.draft_model is not None and (not model.loaded_tp or own_sh is not None):
             from ..modules.sparse_head import token_stats_path
-            # Drafters with a head of their own (Gemma4 assistant) take the subset there; the others borrow the
-            # target's head and the subset mirrors it
-            own = getattr(self.draft_model, "sparse_head_linear", None)
-            lm = own() if own is not None else model.modules[model.logit_layer_idx]
+            # Drafters with a head of their own (Gemma4 assistant) or TP output-rank head (Hy4 DFly2)
+            # take the subset there; the others borrow the target's head and the subset mirrors it
+            lm = own_sh() if own_sh is not None else model.modules[model.logit_layer_idx]
             self.sparse_head = lm.make_sparse_head(
                 sparse_draft_head,
                 model.config.vocab_size,
@@ -669,6 +705,8 @@ class Generator:
                 serials.append(self.enqueue(j))
             return serials
 
+        job._enqueue_order = self.job_serial
+        job._prefill_skips = 0
         job.prepare_for_queue(self, self.job_serial)
         self.job_serial += 1
         self.pending_jobs.append(job)
@@ -800,8 +838,22 @@ class Generator:
         prefilling = [job for job in self.active_jobs if not job.is_prefill_done()]
         chunk_size = None
         deferred = []
+        selected = None
+        def _rem_prefill(j):
+            return sum(max(0, len(s.sequence_ids) - 1 - s.kv_position) for s in j.sequences)
+        def _select_prefill(cands):
+            if self.prefill_policy == "fifo":
+                return min(cands, key = lambda j: getattr(j, "_enqueue_order", 0))
+            if self.prefill_policy == "srpt":
+                starved = [j for j in cands if getattr(j, "_prefill_skips", 0) >= self.prefill_max_skips]
+                if starved:
+                    return min(starved, key = lambda j: (-getattr(j, "_prefill_skips", 0), getattr(j, "_enqueue_order", 0)))
+                return min(cands, key = lambda j: (_rem_prefill(j), getattr(j, "_enqueue_order", 0)))
+            sel = cands[self.prefill_rotation % len(cands)]
+            self.prefill_rotation += 1
+            return sel
         if prefilling and len(prefilling) < len(self.active_jobs) and \
-                (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0):
+                (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0 or self.prefill_policy in ("srpt", "fifo")):
             if self.shared_chunk_size < self.max_chunk_size:
                 chunk_size = self.shared_chunk_size
             if self.prefill_cooldown_left > 0:
@@ -809,11 +861,18 @@ class Generator:
                 deferred = prefilling
             else:
                 self.prefill_cooldown_left = self.prefill_cooldown
-                selected = prefilling[self.prefill_rotation % len(prefilling)]
-                self.prefill_rotation += 1
+                selected = _select_prefill(prefilling)
                 deferred = [job for job in prefilling if job is not selected]
+        elif prefilling and self.prefill_policy == "fifo" and len(prefilling) > 1:
+            self.prefill_cooldown_left = 0
+            selected = _select_prefill(prefilling)
+            deferred = [job for job in prefilling if job is not selected]
         else:
             self.prefill_cooldown_left = 0
+        if selected is not None:
+            selected._prefill_skips = 0
+            for job in deferred:
+                job._prefill_skips = getattr(job, "_prefill_skips", 0) + 1
         for job in list(self.active_jobs):
             if any(job is d for d in deferred):
                 continue
@@ -832,7 +891,10 @@ class Generator:
                 self.pipeline.flush()
             self.reap_pipeline_failures(results)
 
-        # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
+        # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows).
+        # The coupled-draft set belongs to this step only: a step that skips the draft round (window 0
+        # at many rows, no drafter, n-gram) must not see the last round's set at verify
+        self._coupled_jobs = None
         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
         if self.sparse_head is not None and draft_window > 0:
@@ -870,7 +932,8 @@ class Generator:
         if round_start is not None and draft_tokens is not None:
             # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
             drafted = draft_tokens.shape[-1]
-            self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if self.mtp_draft else 1)
+            ar_head = self.mtp_draft or bool(self.draft_model.caps.get("sparse_head_ar_steps", False))
+            self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if ar_head else 1)
 
         # Visualization
         if self.visualizer:
@@ -923,6 +986,8 @@ class Generator:
         self.stage_arenas = {}
         self.draft_input_ids_pinned = None
         self.draft_ids_pinned = None
+        if self.sparse_head is not None and self.draft_model is not None and hasattr(self.draft_model, "drop_graphs"):
+            self.draft_model.drop_graphs()
         self.filter_pool.shutdown(wait = False)
 
 
@@ -1265,6 +1330,9 @@ class Generator:
 
     def iterate_draftmodel_mtp_gen(self, results: list, window: int):
 
+        # Its target-cache path stages positions = kv_seqlens (no rope delta): not for Hy4 image
+        # prompts (cap mrope_positions, docs/vision-design.md 2.2), which draft with DFly2
+        assert "mrope_positions" not in self.model.caps, "mrope_positions: the MTP draft loop has no rope delta"
         self._draft_conf_round = None
 
         # Get shape of active batch
@@ -1386,6 +1454,46 @@ class Generator:
 
 
     # TODO: Refactor, share code with other draft fns
+    def _draft_coupling(self, params: dict, window: int):
+        """Coupled drafts (drafter cap draft_coupled_sampling): per drafting job (params
+        "draft_jobs" order) the seeds its next `window` verify positions will draw from job.rng
+        (peeked, the state is restored), the fused sampler's inverse temperature, and a flag (0:
+        greedy draft). The drafter then picks argmax(l * inv_temp + G(seed_{k-1}, id)) for d_k with
+        the sampler's own noise, so a draft close to the target distribution lands on the token the
+        target samples. Invariant (a correctness rule, not only acceptance): d_k uses only the seed
+        of verify row k - 1, the row that checks it. Flag 1 therefore needs _rows_draw_in_order
+        (one draw per row, in order) and the fused sampler in a sampling mode (min-p and top-k/p
+        too: the same noise, one draw per row; the draft then misses only in the cut tail); the
+        verify keeps row 0 only for a flagged job that fails it later (draft_coupled_guard).
+        Modes with flag 1 (P6 ACC-T, 32 jobs per bsz, T 0.9): plain sampling (coupled - greedy tau
+        +0.082 / +0.085 at bsz 1 / 4) and top-k/p (+0.020 / +0.033); min-p 0.05 measured -0.034 /
+        -0.001, so it keeps greedy drafts (flag 0)"""
+        from .sampler.custom import SS_Fused
+        coupled_modes = (SS_Fused.MODE_SAMPLE, SS_Fused.MODE_SAMPLE_FILTERS)
+        jobs = params["draft_jobs"]
+        self._coupled_jobs = set()
+        seeds = torch.zeros((len(jobs), window), dtype = torch.long)
+        inv_temp = torch.ones((len(jobs),), dtype = torch.float)
+        flag = torch.zeros((len(jobs),), dtype = torch.int)
+        for r, job in enumerate(jobs):
+            s = job.sampler
+            f = s.steps[-1] if getattr(s, "fused_only", False) and s.steps else None
+            if not isinstance(f, SS_Fused) or f.mode not in coupled_modes:
+                continue
+            if not _rows_draw_in_order(job):
+                continue
+            state = job.rng.getstate()
+            seeds[r] = torch.tensor([job.rng.randint(0, (1 << 32) - 1) for _ in range(window)], dtype = torch.long)
+            job.rng.setstate(state)
+            inv_temp[r] = f.inv_temp
+            flag[r] = 1
+            self._coupled_jobs.add(id(job))
+        if bool(flag.any()):
+            params["draft_seeds"] = seeds
+            params["draft_inv_temp"] = inv_temp
+            params["draft_flag"] = flag
+            params["draft_vocab"] = self.tokenizer.actual_vocab_size
+
     def iterate_draftmodel_dflash_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
@@ -1439,12 +1547,21 @@ class Generator:
         # Run draft model. A drafter with sliding-window states appends its block to each row's
         # window ring; the rows the verification accepts are written over it afterwards
         # (update_kv_from_target below), which also rolls the state back to the K/V position
+        # A drafter without a cache of its own (Hy4-flash DFly2) writes its block into the target's cache
+        # layers at the rows the verification rewrites, so it drafts at the window, and takes the state it
+        # carries from the last target forward per job (update_kv_from_target below)
+        target_kv = self.draft_model.caps.get("draft_uses_target_cache", False)
         params = {
             "attn_mode": "flash_attn",
             "block_table": block_index,
-            "cache": self.draft_cache,
+            "cache": self.cache if target_kv else self.draft_cache,
             "cache_seqlens": cache_seqlens,
         }
+        if target_kv:
+            params["draft_window"] = window
+            params["draft_jobs"] = [job for job in self.active_jobs if job.is_prefill_done()]
+            if self.draft_model.caps.get("draft_coupled_sampling"):
+                self._draft_coupling(params, window)
         if self.draft_recurrent:
             params["recurrent_states"] = [job.recurrent_state.draft for job in self.active_jobs if job.is_prefill_done()]
         if self.draft_calibrator is not None:
@@ -1746,7 +1863,8 @@ class Generator:
         # since the kernels bound their reads by the cache lengths
         max_pages_batch = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
         max_pages_batch = (max_pages_batch + 15) // 16 * 16
-        use_offsets = "mrope" in self.model.caps
+        # mrope_positions (Hy4-flash vision): positions = kv_position + delta, the model takes the delta
+        use_offsets = "mrope" in self.model.caps or "mrope_positions" in self.model.caps
         arena = self._stage_arena(batch_size, max_pages_batch, use_offsets)
         block_index, cache_seqlens, positions = arena[1]
 
@@ -1839,6 +1957,11 @@ class Generator:
             "recurrent_history": draft_tokens is not None,
             "pinned_staging": True,
         }
+        if "mrope_positions" in self.model.caps:
+            # Hy4 (VM3): per row its last image slot; a row below that slot's graph_min_slot raises
+            lm = [job.hy4_last_mm_slot for job in batch_jobs for _ in job.sequences]
+            if any(m >= 0 for m in lm):
+                params["hy4_last_mm_slot"] = lm
         self._upload_arena(arena, batch_size, max_pages_batch, use_offsets, params)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
@@ -1976,15 +2099,7 @@ class Generator:
                 if a == b: continue
                 r = row
                 row += 1
-                batchable = (
-                    not _NO_BATCH_READBACK
-                    and b - a == 1
-                    and job.checkpoint is None
-                    and job.forced_ids is None
-                    and job.new_tokens >= job.min_new_tokens
-                    and not any(f.is_active or f.trigger_token is not None for f in job.filters)
-                    and not job.sampler.reqs_past_ids
-                )
+                batchable = not _NO_BATCH_READBACK and b - a == 1 and _rows_draw_in_order(job)
                 if not batchable:
                     continue
                 job_logits = batch_logits[a:b, :, :]
@@ -2016,6 +2131,15 @@ class Generator:
                 # and constrain the positions after it, and a pending constrain_output_now injection is
                 # consumed one token per sampled position
                 staged = None
+                # Coupled drafts (_draft_coupling) need the rows to draw in order. A job flagged at draft
+                # time that no longer does keeps row 0 only (always reached, so unbiased), loudly
+                coupled_guard = self._coupled_jobs is not None and id(job) in self._coupled_jobs \
+                    and not _rows_draw_in_order(job)
+                if coupled_guard:
+                    self.draft_coupled_guard += 1
+                    if self.draft_coupled_guard == 1:
+                        print(f" !! Generator: job {job.identifier!r} was drafted with coupled seeds but its verify "
+                              f"rows do not draw in order; keeping row 0 only (counted in draft_coupled_guard)")
                 st = staged_jobs.get(id(job))
                 if st is not None:
                     staged, rng_state = st
@@ -2082,7 +2206,7 @@ class Generator:
                     # draft acceptance so state can be stashed at an exact page boundary.
                     if draft_tokens is not None and i < batch_logits.shape[1] - 1:
                         cp_boundary = batch_states is not None and job.is_stash_boundary()
-                        if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
+                        if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary or coupled_guard:
                             rejected = reject_remainder(job, j, i, batch_states)
                             break
 
@@ -2193,6 +2317,11 @@ class Generator:
                 update_params["recurrent_states"] = [job.recurrent_state.draft for job in drafting]
                 lengths = [0 if id(job) in rewound_jobs or job.recurrent_state is None else n
                            for job, n in zip(drafting, accepted_lengths)]
+            if self.draft_model.caps.get("draft_uses_target_cache", False):
+                # The drafter carries per-job state from this forward; a rewound job's is stale
+                update_params["draft_jobs"] = [job for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])
+                                               if a != b]
+                update_params["rewound_jobs"] = rewound_jobs
             self.draft_model.update_kv_from_target(
                 target_hidden = p_export_states,
                 cache = self.draft_cache,

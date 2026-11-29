@@ -91,8 +91,14 @@ class PrefillPipeline:
 
         draft_stage = None
         if draft_model is not None:
-            if draft_model.loaded_tp or draft_model.caps.get("load_with_target") \
-                    or draft_model.caps.get("draft_uses_target_cache"):
+            if draft_model.loaded_tp:
+                return None
+            # A drafter whose prefill does nothing (cap draft_prefill_noop, Hy4-flash DFly2 under
+            # EXL3_HY4_PIPE_PREFILL=1: no cache of its own, its first round is a plain decode) needs no
+            # draft stage, even when it reads the target's cache: prefill() then takes no then callback
+            if draft_model.caps.get("draft_prefill_noop"):
+                return stages, None
+            if draft_model.caps.get("load_with_target") or draft_model.caps.get("draft_uses_target_cache"):
                 return None
             draft_devices = {torch.device(m.device) for m, _, _ in draft_model.fwd_modules}
             draft_devices.discard(torch.device("cpu"))
@@ -210,6 +216,10 @@ class PrefillPipeline:
         last cache-writing layer, for a drafter that reads the states after the final norm. then(params) runs at
         the draft stage with the params of the finished pass, so with the exported states.
         """
+        # Without a draft stage nothing would run a then callback: refuse it instead of dropping it
+        if self.draft_stage is None and then is not None:
+            raise RuntimeError("PrefillPipeline: a then callback with no draft stage would be dropped "
+                               "(a draft_prefill_noop drafter must not pass one)")
         with self.cond:
             while self.passes >= self.max_passes:
                 self.cond.wait()
@@ -282,6 +292,8 @@ class PrefillPipeline:
             for s, layers in by_stage.items():
                 steps[s] = lambda layers = layers: side.update(snapshot.stash_layers(layers))
         if state.draft is not None:
+            if self.draft_stage is None:
+                raise RuntimeError("PrefillPipeline: a draft state to stash with no draft stage")
             steps[self.draft_stage] = lambda: stashed.__setitem__("draft", state.draft.stash())
         item = _Item(steps, owner, False)
         self.pending_stashes.add(id(stashed))

@@ -44,7 +44,22 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
 # restores the atomic adds
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
-MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
+MAX_BSZN = 16  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
+# Shared experts overlapped with the routed path on a side stream (decode rows, fused path):
+# per-model opt-in (BlockSparseMLP(shared_overlap = True)); EXL3_MOE_SHARED_OVERLAP=0/1 overrides
+_shared_overlap_env = os.environ.get("EXL3_MOE_SHARED_OVERLAP")
+_side_streams: dict = {}
+
+
+def _side_stream(device: torch.device) -> torch.cuda.Stream:
+    """One side stream per device, made at load (outside any graph capture), with its own cuBLAS
+    workspace: ext.hgemm (fp32 out, 2-8 rows) may run there while the main stream runs another"""
+    s = _side_streams.get(device.index)
+    if s is None:
+        s = torch.cuda.Stream(device = device)
+        ext.set_stream_cublas_ws(device.index, s.cuda_stream)
+        _side_streams[device.index] = s
+    return s
 
 @dataclass
 class FusedBuffers:
@@ -77,11 +92,22 @@ _moe_shared_coop = os.environ.get("EXL3_MOE_SHARED_COOP", "1") != "0"
 # Router types whose selection runs entirely on the deterministic ext paths (routing_gemm.cu +
 # fixed-order top-k with FMA-only activations), so under tensor parallelism every rank can route
 # for itself on the (rank-identical) residual stream instead of receiving the selection by
-# broadcast from the output rank: two collectives per MoE layer per token fewer. Every router in
-# use is on those paths except the grouped DS3 router (n_group > 1, Ling 3.x), which is still
-# torch-composed (fp32 logits) and keeps the broadcast
+# broadcast from the output rank: two collectives per MoE layer per token fewer. The DS3 router
+# (routing_ds3) computes its bsz > 1 logits with a torch FP32 matmul (cuBLAS: reproducible on
+# same-architecture, same-SM-count GPUs, not by construction), so it keeps the broadcast unless the
+# model opts in per module (the export's "replicate_routing"; Hy4: EXL3_HY4_TP_REP_ROUTE, default
+# on, gated by G1 with EXL3_TP_ROUTING_CHECK)
 _replicated_router_types = ("std", "std_bias", "dots", "sqrtsp", "sqrtsp_hash")
+_opt_in_router_types = ("ds3",)
 _routing_check_stats = {}
+
+
+def _tp_replicate_routing(router_type: str, opt_in: bool, check: bool) -> bool:
+    """Under TP: every rank routes for itself (True) or the output rank broadcasts its selection (False).
+    EXL3_TP_ROUTING_CHECK (check) always keeps the broadcast, so each rank's own selection is compared"""
+    if check:
+        return False
+    return router_type in _replicated_router_types or (opt_in and router_type in _opt_in_router_types)
 
 def _routing_check_compare(key, local_sel, local_w, sel, w):
     import atexit
@@ -188,7 +214,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         frange_dim: int = 0,
         gate_up_interleaved: bool = False,
         alt_residual_channel: bool = False,
-        qbits_key: str = "bits"
+        qbits_key: str = "bits",
+        coop_wide: tuple[int, int] | None = None,
+        coop_ksplit_b: int = 0,
+        shared_overlap: bool = False,
     ):
         super().__init__(config, key, None)
 
@@ -490,6 +519,18 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         self.bc = None
         self.bc_sh_exp = False
+        # Tile geometry of the fused decode launch per stage (gate/up, down): -1 shape rule,
+        # 0 narrow, 1 wide (BC_BlockSparseMLP.set_coop_wide); None keeps the rule for both
+        assert coop_wide is None or (len(coop_wide) == 2 and all(v in (-1, 0, 1) for v in coop_wide)), \
+            "coop_wide must be None or two values in (-1, 0, 1)"
+        self.coop_wide = tuple(coop_wide) if coop_wide is not None else None
+        # k-split of the fused decode down stage when its grid is under 1.5 waves (0 keeps the
+        # rule; BC_BlockSparseMLP.set_coop_ksplit_b). Not bit-exact to the rule: FP32 partial order
+        assert 0 <= coop_ksplit_b <= 8, "coop_ksplit_b must be 0..8"
+        self.coop_ksplit_b = coop_ksplit_b
+        # Shared experts on a side stream during decode (see load_local / forward)
+        self.shared_overlap = shared_overlap
+        self.ovl = None
         self.fused_mode_buffers = None
         self.mtile_ok = False
         self.fused_rows = TEMP_ROWS_FUSED
@@ -603,10 +644,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         out_d = temp_output[:bszn_rows].view(bszn_rows, 1, Ho)
         out_d2 = temp_output
 
-        # Completion counters + expert-run table of the fused decode kernels
-        # (BC_BlockSparseMLP.run_bszN): the kernels reset each other's counters for the next
-        # call, so they only need zeroing once
-        coop_ctr = g_tensor_cache.get(device, (bszn_rows * (I // 128) + MAX_BSZN * (Ho // 128) + 2 * bszn_rows + 3,), torch.int, "moe1_coop_ctr")
+        # Completion counters + expert-run table + per-slot ready/seen counters of the fused
+        # decode kernels (BC_BlockSparseMLP.run_bszN, length exl3_moe_coop_ctr_len): the last
+        # consumer of every counter resets it, so they only need zeroing once. I and Ho in the name:
+        # two module shapes of one length would read each other's run table as counters
+        coop_ctr = g_tensor_cache.get(device, (bszn_rows * (I // 128) + MAX_BSZN * (Ho // 128) + 4 * bszn_rows + 3,), torch.int, f"moe1_coop_ctr_{I}_{Ho}")
         coop_ctr.zero_()
         # Rotated up-projection input per slot for the fused kernels at bsz > 1 (yh holds the gate's)
         had_u = g_tensor_cache.get(device, (bszn_rows, Hi), torch.half, "moe1_temp_hidden_u")
@@ -741,6 +783,31 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 act_relu2 = self.activation_fn == "relu2",
                 sh_coop = self.shared_coop_ok(),
             )
+            if self.coop_wide is not None:
+                self.bc.set_coop_wide(*self.coop_wide)
+            if self.coop_ksplit_b:
+                self.bc.set_coop_ksplit_b(self.coop_ksplit_b)
+
+            # Shared experts on a side stream, overlapped with routing, latent_in and the fused
+            # decode kernels (the shared GEMVs fill the SMs the kernels' tail waves leave idle).
+            # The side stream has its own small-M GEMV scratch (lane 1). Same kernels, same
+            # inputs: bit-exact either way. fp16 shared experts only: their GEMVs touch no other
+            # per-device state (EXL3 GEMMs share the device's lock buffer, BC_GatedMLP its
+            # g_tensor_cache tensors), and the side stream has its own cuBLAS workspace. Side-stream
+            # tensors are freed back to the side stream's pool; each later use there waits on a
+            # fork recorded after the main stream's reads
+            on = self.shared_overlap if _shared_overlap_env in (None, "") else _shared_overlap_env != "0"
+            self.ovl = None
+            dev = torch.device(device)
+            sh = self.shared_experts
+            sh_fp16 = sh is not None and all(
+                l.quant_type == "fp16"
+                for l in [*getattr(sh, "gates", []), *getattr(sh, "ups", []), *getattr(sh, "downs", [])]
+            )
+            if on and sh_fp16 and not self.bc_sh_exp and dev.type == "cuda":
+                from .quant.fp16 import small_m_gemv_scratch
+                small_m_gemv_scratch(dev, 1)
+                self.ovl = (_side_stream(dev), torch.cuda.Event(), torch.cuda.Event())
 
             # Larger buffers for fused path, if supported. Wide row tiles (32 / 64 rows, separate
             # N = 128 kernel instances) exist for the mul1 codebook; with them the fused tier's
@@ -1029,6 +1096,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
     def unload(self):
         self.cpu_unload()
         self.bc = None
+        self.ovl = None
         self.fused_mode_buffers = None
         self.batch_recon = None
         if self.multi_gate is not None:
@@ -1076,7 +1144,27 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
-        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN
+        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN and bsz * self.num_experts_per_tok <= 512
+
+        # Shared experts on the side stream (load_local), joined before the shared add below.
+        # Decode rows on the plain fused path only: no TP, CPU experts, routing broadcast or
+        # calibration capture. The fork follows x on x's device (a layer split runs modules on
+        # another device than the current one)
+        shared_ovl = None
+        ovl = self.ovl
+        if (
+            ovl is not None and bszn_eligible and not self.tp_reduce and self.routing_device is None and
+            self.cpu_split_first is None and not self.cpu_offload and
+            not params.get("activate_all_experts") and "capture_sens" not in params and
+            "capture" not in params and not params.get("tp_warmup") and not params.get("autosplit_measure")
+        ):
+            from .quant.fp16 import small_m_gemv_lane
+            side, ev_fork, ev_join = ovl
+            ev_fork.record(torch.cuda.current_stream(x.device))
+            side.wait_event(ev_fork)
+            with torch.cuda.stream(side), small_m_gemv_lane(1):
+                shared_ovl = self.shared_experts.forward(x, params)
+            ev_join.record(side)
 
         # Routing
         if self.router_pre_norm:
@@ -1657,6 +1745,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             final_hidden_states = self.routed_post_norm.forward(final_hidden_states, params)
 
         # Shared experts
+        if shared_ovl is not None:
+            torch.cuda.current_stream(x.device).wait_event(ovl[2])
+            assert not bc_sh_exp and shared_hidden_states is None
+            shared_hidden_states = shared_ovl
         if self.shared_experts and not bc_sh_exp:
             y = shared_hidden_states
             if y is None:
@@ -1859,6 +1951,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 "alt_residual_channel": self.alt_residual_channel,
                 "key_tid2eid": self.tid2eid_key,
                 "key_e_score_bias_vl": self.e_score_bias_vl_key,
+                "coop_wide": self.coop_wide,
+                "coop_ksplit_b": self.coop_ksplit_b,
+                "shared_overlap": self.shared_overlap,
             },
             # Hash-MoE bootstrap layers (DeepSeek-V4): frozen token->experts table, needed
             # wherever routing runs (the output device, like the routing gate)
@@ -1918,7 +2013,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Replicated routing: every rank holds the gate and routes for itself (no selection
         # broadcast); the residual stream is rank-identical by construction of the deterministic
         # paths, so the selections agree. The check tool keeps the broadcast for comparison
-        replicate = exported["kwargs"]["router_type"] in _replicated_router_types and not _routing_check
+        replicate = _tp_replicate_routing(exported["kwargs"]["router_type"],
+                                          exported.get("replicate_routing", False), _routing_check)
 
         # Tensor parallel
         if unit == "channels":

@@ -1250,3 +1250,58 @@ def dsa_indexer_scores(
             grid = (triton.cdiv(R, block_m), triton.cdiv(max(T, 1), block_n))
             _dsa_indexer_kernel[grid](*t_args, **t_consts((block_m, block_n)), num_warps = num_warps, num_stages = num_stages)
     return scores[:, :T]
+
+
+def dsa_indexer_scores_multirow(
+    q_idx,                   # (R, H_i, D_i) fp16, rope applied
+    weights,                 # (R, H_i) fp16 raw head weights
+    k_idx,                   # flat paged pool (pages * epp, D_i) fp16
+    block_table,             # (R, num_pages_per_row) int32
+    seqlens,                 # (R,) int32 token positions
+    own_groups,              # (R,) int32 number of complete groups (< own) per row
+    compress_rate,
+    g_cap,                   # max group columns (num_pages_per_row * epp)
+    scores,                  # (R, S_stride) fp32/fp16 backing
+    epp,
+    block_n = 128,
+    num_warps = 8,
+    num_stages = 2,
+    scale = None,
+):
+    """Batched decode indexer scores across R independent rows in a single Triton launch (MULTIROW=1).
+    Pre-fills scores with -inf so tiles past each row's own_groups[r] retire immediately; bit-exact to
+    looping dsa_indexer_scores per row followed by mask_groups."""
+    R, H_i, D_i = q_idx.shape
+    if scale is None:
+        scale = D_i ** -0.5 * H_i ** -0.5
+    bt2d = block_table.contiguous()
+    npr = bt2d.shape[1]
+    T_arr = own_groups.to(torch.int32).contiguous()
+    q_pos0_arr = seqlens.to(torch.int32).contiguous()
+    dbg = 1 if (dsa_debug_bounds and epp) else 0
+    dbg_pages = -(-k_idx.shape[0] // epp) if dbg else 0
+    T_pad = triton.cdiv(max(g_cap, 1), block_n) * block_n
+    S_stride = scores.shape[1]
+    assert scores.shape[0] >= R and S_stride >= T_pad and S_stride % 8 == 0 \
+        and scores.stride(1) == 1 and scores.stride(0) == S_stride, \
+        "dsa_indexer_scores_multirow: score backing must be a row-contiguous (>= R, >= g_cap rounded to tile) view"
+    with torch.cuda.device(q_idx.device):
+        scores.fill_(float("-inf"))
+        f_args = (q_idx, weights, k_idx, scores, T_arr, R, q_pos0_arr, T_arr, bt2d, npr)
+        def f_consts(bn):
+            return dict(
+                H_i = H_i, H_pad = max(triton.next_power_of_2(H_i), 16), D_i = D_i,
+                S_stride = S_stride, compress_rate = compress_rate,
+                scale = scale,
+                BLOCK_N = bn, SEQ = 1, MULTIROW = 1, EPP = epp,
+                DEBUG_BOUNDS = dbg, DEBUG_PAGES = dbg_pages,
+            )
+        block_n = pick_config(
+            q_idx.device, "dsa_indexer_fewq_mr",
+            (H_i, D_i, S_stride, compress_rate, epp, dbg, num_warps, num_stages, block_n),
+            halving_ladder(block_n),
+            lambda bn: shared_bytes(_dsa_indexer_fewq_kernel, f_args, **f_consts(bn),
+                                    num_warps = num_warps, num_stages = num_stages))
+        grid = (R, triton.cdiv(max(g_cap, 1), block_n))
+        _dsa_indexer_fewq_kernel[grid](*f_args, **f_consts(block_n), num_warps = num_warps, num_stages = num_stages)
+    return scores[:, :g_cap]

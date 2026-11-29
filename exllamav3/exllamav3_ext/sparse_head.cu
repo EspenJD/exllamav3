@@ -153,6 +153,7 @@ __global__ void sparse_head_final_kernel
     best.idx = 0;
     for (int c = threadIdx.x; c < n_active; c += SH_THREADS)
     {
+        if (cols[c] < 0) continue;
         float v = 0.0f;
         for (int ks = 0; ks < ksplit; ++ks)
             v += part[((size_t)ks * m + r) * n_alloc + c];

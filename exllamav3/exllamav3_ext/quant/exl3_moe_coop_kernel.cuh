@@ -43,7 +43,7 @@ template <bool WIDE> constexpr int tile_wk() { return WK / tile_wn<WIDE>(); }  /
 template <bool WIDE> constexpr int tile_cols() { return tile_wn<WIDE>() * COLS; }
 template <bool WIDE> constexpr int tile_gpc() { return tile_cols<WIDE>() >= 128 ? 1 : 128 / tile_cols<WIDE>(); }  // block groups per 128-chunk
 template <bool WIDE> constexpr int tile_cpb() { return tile_cols<WIDE>() >= 128 ? tile_cols<WIDE>() / 128 : 1; }  // 128-chunks per block
-constexpr int MAX_SLOTS = 256;                  // MAX_BSZN * top_k bound (top_k <= 32)
+constexpr int MAX_SLOTS = 512;                  // MAX_BSZN * top_k bound (bsz <= 16, top_k <= 32)
 constexpr int STAGE_WORDS = WNT * 8 * 8;        // words per warp per k-slice at 8 bpw
 constexpr float R_SCALE = 0.088388347648f;      // 1/sqrt(128)
 
@@ -253,12 +253,12 @@ __device__ __forceinline__ void build_runs
     const int my_e = t < slots ? sh_local[t] : -1;
     if (my_e >= 0)
     {
-        const int key = (my_e << 8) | t;
+        const int key = (my_e << 9) | t;
         int rank = 0;
         for (int u = 0; u < slots; ++u)
         {
             const int eu = sh_local[u];
-            rank += (eu >= 0 && ((eu << 8) | u) < key) ? 1 : 0;
+            rank += (eu >= 0 && ((eu << 9) | u) < key) ? 1 : 0;
         }
         sh_order[rank] = (int16_t) t;
         atomicMax(sh_res, rank + 1);     // active slot count
@@ -379,7 +379,11 @@ __device__ __forceinline__ void gemv_tile
     // A fragment row of this lane: rows[lane / 4] of the run
     const int r0 = lane >> 2;
     const bool r0_ok = r0 < nrows;
-    const size_t a_row0 = r0_ok ? (size_t) rows[r0] * a_stride2 : 0;
+    // Lanes past the run's rows load the run's first row (the value is zeroed below). Kernel B has
+    // waited for every row of its run; any other act_out row may still be in flight from kernel A
+    // under PDL (a load there is a data race). Measured (pdl-coop receipt): K5 kernel B -7 us per
+    // layer at bsz 1 vs row 0; a select between two pointers made the loads generic (LD.E)
+    const size_t a_row0 = (size_t) rows[r0_ok ? r0 : 0] * a_stride2;
     const half2 hzero = __half2half2(__ushort_as_half(0));
 
     [[maybe_unused]] int x_src_a = 0, x_src_b = 0, x_s2 = 0;
@@ -455,11 +459,16 @@ __device__ __forceinline__ void gemv_tile
                 __syncwarp();
             }
 
-            // A fragment: lane covers row lane/4, k pairs (2(lane%4), +1) and (+8, +9)
+            // A fragment: lane covers row lane/4, k pairs (2(lane%4), +1) and (+8, +9). Every lane
+            // loads (lanes past the run's rows: the run's first row, above) and the VALUE is selected: a
+            // select of the address made nvcc point those lanes at a zero on the stack, a generic
+            // load from local memory per k-slice on 28 of 32 lanes at bsz 1 (ncu M2)
             const size_t a_col = (size_t) (ks0 + i) * 8 + (lane & 3);
+            const half2 av01 = A2[a_row0 + a_col];
+            const half2 av23 = A2[a_row0 + a_col + 4];
             FragB a01, a23;
-            a01[0] = r0_ok ? A2[a_row0 + a_col] : hzero;
-            a23[0] = r0_ok ? A2[a_row0 + a_col + 4] : hzero;
+            a01[0] = r0_ok ? av01 : hzero;
+            a23[0] = r0_ok ? av23 : hzero;
             a01[1] = hzero;
             a23[1] = hzero;
 
@@ -556,6 +565,81 @@ __device__ __forceinline__ bool arrive_last(int* counter, int expected, int* sh_
     bool last = *sh_flag;
     if (last) __threadfence();
     return last;
+}
+
+// PDL: let the dependent grid (kernel B) launch once every block of this grid has started. Kernel
+// A calls it first, before any write: what B reads without an acquire (run table, routing,
+// input) comes from earlier kernels, complete before A started. A's act_out reaches B through
+// the release / acquire on p.rdy
+__device__ __forceinline__ void pdl_launch_dependents()
+{
+    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    #endif
+}
+
+// PDL, kernel B's last instruction on every path: block 0 waits for kernel A to complete, so the
+// end of B (which needs every block to exit) again implies the end of A (stream order ties the
+// next kernel to B only). One block suffices; in every block it cost ~1 us per call at bsz 1.
+// Returns at once when B was not launched as a dependent
+__device__ __forceinline__ void pdl_wait_primary()
+{
+    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (blockIdx.x == 0) asm volatile("griddepcontrol.wait;" ::: "memory");
+    #endif
+}
+
+__device__ __forceinline__ void red_release_gpu_add(int* ptr, int v)
+{
+    asm volatile("red.release.gpu.global.add.s32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void st_relaxed_gpu(int* ptr, int v)
+{
+    asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ int load_acquire_gpu(const int* ptr)
+{
+    int v;
+    asm volatile("ld.acquire.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+// Kernel B: wait until kernel A has written every act_out chunk of the run's slots (one thread per
+// row). With a plain (non-PDL) launch kernel A has finished: no wait
+__device__ __forceinline__ void wait_slots_ready(const MoeCoopParams& p, const int* rows, int nrows)
+{
+    if (threadIdx.x < nrows)
+    {
+        const int s = rows[threadIdx.x];
+        const int chunks = p.I / 128;
+        // Bounded: a lost producer (counter state broken by a failed call) traps instead of hanging
+        for (long long n = 0; load_acquire_gpu(p.rdy + s) < chunks; ++n)
+        {
+            if (n > (1LL << 26)) __trap();
+            __nanosleep(64);
+        }
+    }
+    __syncthreads();
+}
+
+// Kernel B, end: count this block as done with the run's slots; the last of a slot's down blocks
+// resets both counters for the next call. Each count follows its own wait in program order (and
+// the wait's acquire), so no reset precedes a wait on the slot. Here, not in the wait: the atomic
+// round trip is off the path from A's signal to B's GEMV
+__device__ __forceinline__ void slots_done(const MoeCoopParams& p, const int* rows, int nrows, int waiters)
+{
+    if (threadIdx.x < nrows)
+    {
+        const int s = rows[threadIdx.x];
+        if (atomicAdd(p.seen + s, 1) == waiters - 1)
+        {
+            // Strong stores: other blocks of the run read rdy[s] with ld.acquire (no data race)
+            st_relaxed_gpu(p.seen + s, 0);
+            st_relaxed_gpu(p.rdy + s, 0);
+        }
+    }
 }
 
 // Number of active slots of a token
@@ -693,9 +777,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
     const int nproj = p.gated ? 2 : 1;
     const int ng = p.I / TCOLS;
 
-    // Reset the down stage's counters for this call (its previous use finished in stream order)
-    for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * THREADS)
-        p.ctr_b[i] = 0;
+    // Counters reset themselves (the last consumer of each zeroes it), so kernel B can start early
+    pdl_launch_dependents();
 
     const int item = blockIdx.x;
     const bool is_gate = p.gated && (item % nproj) == 0;
@@ -724,31 +807,28 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
     const int k_end = kslices_all * (ks + 1) / p.ksplit_a;
 
     const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[local];
-    const half2* A2;
-    size_t a_stride2;
-    if (p.a_global)
-    {
-        A2 = (const half2*) (is_gate ? p.had_g : p.had_u);
-        a_stride2 = (size_t) p.Hi / 2;
-    }
-    else
-    {
-        // bsz 1: every run is a single slot; rotate its input into shared memory here. A zero
-        // row stride makes the tile read it whatever the slot index (which still selects the C row)
-        const SlotInfo si = slot_info(p, sh_rows[0]);
-        for (int c = warp; c < p.Hi / 128; c += WK)
-            rotate_chunk(p, si.row, suh, c, sh_A, lane);
-        __syncthreads();
-        A2 = (const half2*) sh_A;
-        a_stride2 = 0;
-    }
-
     {
         const uint32_t* B32 = (const uint32_t*) (is_gate ? p.g_trellis : p.u_trellis)[local];
         // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
         const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
         void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
-        gemv_tile<bits, cb, WIDE, HALF>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
+        // One call per address space: with one pointer for both, the A fragment loads are generic
+        // (LD.E); with a call each, the global path gets LDG and the shared path LDS
+        if (p.a_global)
+        {
+            const half2* A2 = (const half2*) (is_gate ? p.had_g : p.had_u);
+            gemv_tile<bits, cb, WIDE, HALF>(B32, A2, (size_t) p.Hi / 2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
+        }
+        else
+        {
+            // bsz 1: every run is a single slot; rotate its input into shared memory here. A zero
+            // row stride makes the tile read it whatever the slot index (which still selects the C row)
+            const SlotInfo si = slot_info(p, sh_rows[0]);
+            for (int c = warp; c < p.Hi / 128; c += WK)
+                rotate_chunk(p, si.row, suh, c, sh_A, lane);
+            __syncthreads();
+            gemv_tile<bits, cb, WIDE, HALF>(B32, (const half2*) sh_A, 0, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
+        }
     }
 
     for (int r = 0; r < nrows; ++r)
@@ -756,8 +836,14 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
     {
         const int s = sh_rows[r];
         const int chunk = (group * CPB + j) / GPC;
-        if (!arrive_last(p.ctr_a + (size_t) s * (p.I / 128) + chunk, GPC * nproj * p.ksplit_a, &sh_flag)) continue;
-        if (p.dbg & 1) continue;
+        int* ctr = p.ctr_a + (size_t) s * (p.I / 128) + chunk;
+        if (!arrive_last(ctr, GPC * nproj * p.ksplit_a, &sh_flag)) continue;
+        if (threadIdx.x == 0) *ctr = 0;
+        if (p.dbg & 1)
+        {
+            if (threadIdx.x == 0) atomicAdd(p.rdy + s, 1);
+            continue;
+        }
         if (warp == 0)
         {
             const int col = chunk * 128 + lane * 4;
@@ -801,6 +887,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
             store_h4(p.act_out + off, a0, a1, a2, a3);
         }
         __syncthreads();
+        // Release: the barrier joins the block's act_out stores, thread 0's release add then orders
+        // them (cumulative) before the count the slot's down blocks acquire
+        if (threadIdx.x == 0) red_release_gpu_add(p.rdy + s, 1);
     }
 }
 
@@ -830,17 +919,18 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
     const int lane = threadIdx.x % 32;
     const int ng = p.Ho / TCOLS;
 
-    // Reset the gate/up stage's counters for the next call
-    for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * THREADS)
-        p.ctr_a[i] = 0;
-
     const int item = blockIdx.x;
     const int ks = item % p.ksplit_b;
     const int rem = item / p.ksplit_b;
     const int run_idx = rem / ng;
     const int group = rem % ng;
     int nrows = 0;
-    if (!read_run(p, run_idx, sh_rows, nrows, sh_res)) return;
+    if (!read_run(p, run_idx, sh_rows, nrows, sh_res))
+    {
+        pdl_wait_primary();
+        return;
+    }
+    wait_slots_ready(p, sh_rows, nrows);
     const int local = slot_info(p, sh_rows[0]).local;
     const int kslices_all = p.I / 16;
     const int k_begin = kslices_all * ks / p.ksplit_b;
@@ -869,7 +959,9 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
             sh_n_active = n;
         }
         __syncthreads();
-        if (!arrive_last(p.ctr_b + (size_t) row * (p.Ho / 128) + chunk, sh_n_active * GPC * p.ksplit_b, &sh_flag)) continue;
+        int* ctr = p.ctr_b + (size_t) row * (p.Ho / 128) + chunk;
+        if (!arrive_last(ctr, sh_n_active * GPC * p.ksplit_b, &sh_flag)) continue;
+        if (threadIdx.x == 0) *ctr = 0;
         if (p.dbg & 2) continue;
 
         const int col = chunk * 128 + lane * 4;
@@ -956,6 +1048,8 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
         }
         __syncthreads();
     }
+    slots_done(p, sh_rows, nrows, ng * p.ksplit_b);
+    pdl_wait_primary();
 }
 
 }  // namespace exl3_moe_coop_ns

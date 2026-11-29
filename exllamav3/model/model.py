@@ -614,14 +614,20 @@ class Model(Model_TPMixin, Model_LSMixin):
                 f"load() instead of loading it on its own"
             )
         attached = None
+        attached_tp = None
         if draft_model is not None and draft_model.caps.get("load_with_target"):
             if tensor_p:
-                raise NotImplementedError(
-                    f"{draft_model.config.architecture} drafting is not currently implemented for tensor-parallel "
-                    f"targets: the drafter reads the target's K/V cache layers, which a TP load shards across devices"
-                )
-            draft_model.attach_to(self)
-            attached = draft_model.modules_with_target(self)
+                # A drafter that runs whole on the output rank (its target layers pinned there) loads on the
+                # output device and attaches once the ranks hold the target (DFly2 under TP2)
+                if not draft_model.caps.get("tp_output_rank_only"):
+                    raise NotImplementedError(
+                        f"{draft_model.config.architecture} drafting is not currently implemented for tensor-parallel "
+                        f"targets: the drafter reads the target's K/V cache layers, which a TP load shards across devices"
+                    )
+                attached_tp = draft_model.modules_for_tp(self)
+            else:
+                draft_model.attach_to(self)
+                attached = draft_model.modules_with_target(self)
 
         # The pass is there to hand back VRAM held by garbage from an earlier model. With nothing
         # allocated on any device yet (the usual first load) there is none, and a full collection
@@ -773,8 +779,12 @@ class Model(Model_TPMixin, Model_LSMixin):
                         tp_backend,
                         verbose,
                         tp_options,
+                        ((draft_model.draft_verifier_params.get("export_state_layers") or set()) | (draft_model.draft_verifier_params.get("export_state_norm_keys") or set())) if attached_tp else None,
+                        attached_tp,
                     )
                     self.output_device = tp_output_device
+                    if attached_tp is not None:
+                        draft_model.attach_to(self)
 
             free_mem()
 
@@ -784,7 +794,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             # Mark every attached cache usable.
             self._mark_caches_initialized()
             # A drafter loaded alongside: finished the way its own load would have
-            if attached is not None:
+            if attached is not None or attached_tp is not None:
                 draft_model.output_device = draft_model.modules[-1].device
                 draft_model._mark_caches_initialized()
         finally:
@@ -913,6 +923,15 @@ class Model(Model_TPMixin, Model_LSMixin):
     @staticmethod
     def get_additional_compiled_tensors(config: Config):
         return {}
+
+
+    def prepare_conversion(self, args: dict):
+        """
+        Conversion hook, called once before the module loop (after the quantization strategy is
+        decided): place data in args["out_dir"] that does not go through the module loop, and add
+        it to the tensor collection if the calibration forwards must read it.
+        """
+        pass
 
 
     def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:

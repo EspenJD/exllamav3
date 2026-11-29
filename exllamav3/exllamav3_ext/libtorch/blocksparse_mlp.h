@@ -178,6 +178,9 @@ struct BC_BlockSparseMLP
         at::Tensor& routing_weights
     );
 
+    void set_coop_wide(int a, int b);
+    void set_coop_ksplit_b(int k);
+
     void run_single_expert_gr
     (
         const at::Tensor& y,

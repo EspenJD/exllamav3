@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 from functools import cached_property
 from typing_extensions import override
 import torch
@@ -12,6 +13,10 @@ from .quant.exl3_lib.quantize import codebook_mcg_mult, codebook_mul1_mult
 from ..ext import exllamav3_ext as ext
 from ..model.model_tp_alloc import TPAllocation
 from ..util.pinned_arena import PinnedArena
+
+# Rows up to which plain fp16 Linears take the small-M GEMV (ext.hgemv_small); overrides the
+# model's config.fp16_small_m_gemv (A/B: 0 = cuBLAS everywhere)
+_small_m_env = os.environ.get("EXL3_FP16_SMALL_M_GEMV")
 
 # MXFP4 (e2m1 + e8m0 block scale) as stored by gpt-oss: each 16-byte block packs 32 fp4 values
 # (low nibble first), one power-of-two scale byte per block
@@ -545,9 +550,29 @@ class Linear(Module):
         if self.alt_key:
             keys += [self.alt_key]
         if any(self.load_exl3(k) for k in keys): return
-        if any(self.load_fp16(k) for k in keys): return
+        if any(self.load_fp16(k) for k in keys):
+            self._enable_small_m_gemv()
+            return
         raise ValueError(f"No tensors found for {self.key} matching supported quantization format.")
 
+
+    def _enable_small_m_gemv(self):
+        """Small-M fp16 GEMV (ext.hgemv_small) for inputs of up to config.fp16_small_m_gemv rows (a
+        per-model opt-in; default 0 keeps cuBLAS for every shape), plain fp16 weights on a CUDA
+        device. EXL3_FP16_SMALL_M_GEMV overrides the model's value"""
+        rows = int(_small_m_env) if _small_m_env not in (None, "") else \
+            int(getattr(self.config, "fp16_small_m_gemv", 0) or 0)
+        inner = self.inner
+        if rows <= 0 or type(inner) is not LinearFP16 or inner.swap_device is not None:
+            return
+        # The weight's own device: a load on "cuda" without an index would key the scratch under
+        # None, and forward (keyed by x.device.index) would never find it (Fable review, ea66075d)
+        device = inner.weight.device
+        if device.type != "cuda":
+            return
+        from .quant.fp16 import small_m_gemv_scratch
+        small_m_gemv_scratch(device)
+        inner.small_m_gemv = min(rows, 4)
 
     @override
     def pin_linears(self):

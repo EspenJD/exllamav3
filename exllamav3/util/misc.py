@@ -132,7 +132,7 @@ class Cleanupper:
                 traceback.print_exc()
 
 
-def install_parent_death_signal() -> bool:
+def install_parent_death_signal(pdeath_sig = None) -> bool:
     """
     On Linux, ask the kernel to terminate this worker if its direct parent dies.
     This is a best-effort safety net for cases where Python shutdown hooks do not
@@ -148,13 +148,14 @@ def install_parent_death_signal() -> bool:
     PR_SET_PDEATHSIG = 1
     parent_pid = os.getppid()
 
+    sig = signal.SIGTERM if pdeath_sig is None else pdeath_sig
     libc = ctypes.CDLL("libc.so.6", use_errno = True)
-    if libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM) != 0:
+    if libc.prctl(PR_SET_PDEATHSIG, sig) != 0:
         return False
 
     # Race check: the parent may have exited before PDEATHSIG was installed.
     if os.getppid() != parent_pid:
-        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), sig)
 
     return True
 

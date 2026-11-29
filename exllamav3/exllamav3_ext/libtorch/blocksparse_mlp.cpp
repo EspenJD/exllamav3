@@ -110,6 +110,25 @@ void BC_BlockSparseMLP::run_bszN
     exl3_moe_coop_run(coop_p, coop_K_gu, coop_K_d, coop_cb, y, selected_experts, routing_weights, sh_o);
 }
 
+void BC_BlockSparseMLP::set_coop_wide(int a, int b)
+{
+    // Per-model tile geometry of the routed fused decode launch, per stage (a: gate/up, b: down):
+    // -1 keeps the shape rule of exl3_moe_coop.cu, 0 forces the narrow tile, 1 the wide one.
+    // EXL3_MOE_COOP_WIDE still wins. The shared-expert launch (sh_coop) keeps the rule
+    TORCH_CHECK(a >= -1 && a <= 1 && b >= -1 && b <= 1, "set_coop_wide: a and b must be -1, 0 or 1");
+    coop_p.tile_a = a + 1;
+    coop_p.tile_b = b + 1;
+}
+
+void BC_BlockSparseMLP::set_coop_ksplit_b(int k)
+{
+    // Per-model k-split of the routed down stage (kernel B) when its grid is under 1.5 waves
+    // (see MoeCoopParams::ksplit_b_pref): 0 keeps the rule. EXL3_MOE_COOP_KSPLIT and
+    // EXL3_MOE_COOP_KSPLIT_B still win. The shared-expert launch (sh_coop) keeps the rule
+    TORCH_CHECK(k >= 0 && k <= 8, "set_coop_ksplit_b: k must be 0..8");
+    coop_p.ksplit_b_pref = k;
+}
+
 #if defined(USE_ROCM)
 // RDNA route of run_bszN: four launches through exl3_rocm_moe_decode into out_d2, then the shared expert (its
 // own multi-row graph, merged through the sigmoid gate when there is one, as the fused kernels do) and the copy

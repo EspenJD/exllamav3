@@ -74,9 +74,8 @@ int DevCtx::get_smem_request(int device)
     return MIN(get_smem_max(device), EXL3_SMEM_MAX_DEFAULT);
 }
 
-void* DevCtx::get_ws(int device)
+void* DevCtx::ws_locked(int device)
 {
-    std::lock_guard<std::mutex> lock(mtx);
     if (!ws[device])
     {
         c10::cuda::CUDAGuard guard(device);
@@ -84,6 +83,39 @@ void* DevCtx::get_ws(int device)
         TORCH_CHECK(e == cudaSuccess, "exl3 workspace allocation failed on device ", device, ": ", cudaGetErrorString(e));
     }
     return ws[device];
+}
+
+void* DevCtx::get_ws(int device)
+{
+    std::lock_guard<std::mutex> lock(mtx);
+    return ws_locked(device);
+}
+
+void* DevCtx::get_ws(int device, cudaStream_t stream)
+{
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!stream_ws.empty())
+    {
+        auto it = stream_ws.find(stream);
+        if (it != stream_ws.end()) return it->second;
+    }
+    return ws_locked(device);
+}
+
+void DevCtx::set_stream_ws(int device, cudaStream_t stream)
+{
+    std::lock_guard<std::mutex> lock(mtx);
+    if (stream_ws.count(stream)) return;
+    c10::cuda::CUDAGuard guard(device);
+    void* p = nullptr;
+    cudaError_t e = cudaMalloc(&p, WORKSPACE_SIZE);
+    TORCH_CHECK(e == cudaSuccess, "exl3 stream workspace allocation failed on device ", device, ": ", cudaGetErrorString(e));
+    stream_ws[stream] = p;
+}
+
+void set_stream_cublas_ws(int device, uintptr_t stream)
+{
+    DevCtx::instance().set_stream_ws(device, (cudaStream_t) stream);
 }
 
 int* DevCtx::get_locks(int device)

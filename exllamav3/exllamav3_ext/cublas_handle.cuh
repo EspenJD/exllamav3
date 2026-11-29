@@ -26,7 +26,7 @@ inline cublasHandle_t exl3_cublas_handle(cudaStream_t stream)
     TORCH_CUDABLAS_CHECK(cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST));
     int device;
     AT_CUDA_CHECK(cudaGetDevice(&device));
-    void* workspace = DevCtx::instance().get_ws(device);
+    void* workspace = DevCtx::instance().get_ws(device, stream);
     TORCH_CUDABLAS_CHECK(cublasSetWorkspace(handle, workspace, WORKSPACE_SIZE));
     return handle;
 }

@@ -1,10 +1,127 @@
 from __future__ import annotations
 import copy
+import threading
 import torch
 from torch import nn
 from ...ext import exllamav3_ext as ext
 from ...util.tensor import to2
 from ...util import first_not_none
+
+# Small-M fp16 GEMV (ext.hgemv_small): scratch of its split-k partial sums and tile counters per
+# device and lane (zeroed once; the kernel resets each counter it uses). Allocated at load,
+# outside any graph capture, and shared by every layer on the device. Lane 0 is the device's
+# main stream; lane 1 the shared-expert side stream of BlockSparseMLP (a GEMV there may run
+# while a lane-0 GEMV runs). forward takes the lane of the work being enqueued, kept per thread
+# (PrefillPipeline runs one thread per device)
+_small_m_scratch: dict = {}
+_small_m_tls = threading.local()
+_SMALL_M_PARTIAL = 4 * 1024 * 1024
+_SMALL_M_CTR = 65536
+
+
+def small_m_gemv_scratch(device: torch.device, lane: int = 0):
+    device = torch.device(device)
+    sc = _small_m_scratch.get((device.index, lane))
+    if sc is None:
+        sc = (
+            torch.empty(_SMALL_M_PARTIAL, dtype = torch.float, device = device),
+            torch.zeros(_SMALL_M_CTR, dtype = torch.int, device = device),
+        )
+        _small_m_scratch[(device.index, lane)] = sc
+    return sc
+
+
+def small_m_gemv_current_lane() -> int:
+    return getattr(_small_m_tls, "lane", 0)
+
+
+class small_m_gemv_lane:
+    """Context: GEMVs this thread enqueues inside use the scratch of this lane"""
+    def __init__(self, lane: int):
+        self.lane = lane
+    def __enter__(self):
+        self.prev = getattr(_small_m_tls, "lane", 0)
+        _small_m_tls.lane = self.lane
+    def __exit__(self, *exc):
+        _small_m_tls.lane = self.prev
+
+
+def small_m_gemv_multi_plan(linears: list):
+    """For Linears that read the same input: a plan for small_m_gemv_multi, or None if any one
+    cannot join it (not a plain fp16 Linear opted into the small-M GEMV, or its forward does more
+    than the GEMV: bias, LoRA, scales, softcap). A Linear that trims its padded output gets the
+    trimmed width (the kernel stores only those columns). Build it after load; LoRA is checked
+    again on every call (an adapter can be set later)"""
+    if not 1 <= len(linears) <= 6:
+        return None
+    rows, segs = 4, []
+    for lin in linears:
+        inner = getattr(lin, "inner", None)
+        if type(inner) is not LinearFP16 or inner.small_m_gemv <= 0 or inner._pinned_store is not None \
+                or inner.bias is not None or inner.weight.device.type != "cuda":
+            return None
+        if lin.lora_a_tensors or lin.pre_scale != 1.0 or lin.softcap != 0.0 or lin.post_scale != 1.0:
+            return None
+        if inner.weight.shape[0] != linears[0].inner.weight.shape[0] or inner.weight.device != linears[0].inner.weight.device:
+            return None
+        rows = min(rows, inner.small_m_gemv)
+        n = inner.out_features
+        if lin.trim_padded_out and lin.out_features != lin.out_features_unpadded:
+            n = lin.out_features_unpadded               # Linear.forward: x[..., :unpadded].contiguous()
+        segs.append((inner.weight, n, inner.out_dtype or torch.half))
+    return rows, segs, None, list(linears)
+
+
+def small_m_gemv_multi_norm_plan(norm, linears: list):
+    """small_m_gemv_multi_plan for Linears that read norm(x) with a half output: the GEMV norms x in
+    its prologue as norm.forward(x, {}, out_dtype = torch.half) does (ext.rms_norm, half in, half
+    out), so each output equals linear.forward(norm(x)) bit for bit and the norm output is never
+    written. None if the norm cannot run there: not a plain RMSNorm, span_heads, groups, a weight
+    that is not one half / bf16 vector on the GEMV's device, K % 4, K > 4096. Only for a call site
+    that would run norm.forward(x, {}, out_dtype = torch.half): no residual, no export of states"""
+    from ..rmsnorm import RMSNorm
+    plan = small_m_gemv_multi_plan(linears)
+    if plan is None or type(norm) is not RMSNorm or norm.span_heads or norm.groups != 1:
+        return None
+    w0 = plan[1][0][0]
+    k = w0.shape[0]
+    if k % 4 != 0 or k > 4096:
+        return None
+    w = None
+    if not norm.unweighted:
+        w = None if norm.weight is None else norm.weight.data
+        if w is None or w.dim() != 1 or w.numel() != k or w.dtype not in (torch.half, torch.bfloat16) \
+                or not w.is_contiguous() or w.device != w0.device:
+            return None
+    return plan[0], plan[1], (w, float(norm.rms_norm_eps), float(norm.constant_bias), float(norm.constant_scale)), plan[3]
+
+
+def small_m_gemv_multi(x: torch.Tensor, plan) -> list | None:
+    """One ext.hgemv_small_multi launch for the plan's Linears: each output equals that Linear's
+    forward(x, {}) bit for bit (a norm plan: forward(norm(x)), x half). None when the plan, the row
+    count or the scratch does not fit; the caller then runs each forward"""
+    if plan is None:
+        return None
+    rows_max, segs, nrm, lins = plan
+    if any(lin.lora_a_tensors for lin in lins):
+        return None
+    k = x.shape[-1]
+    x2 = x.view(-1, k)
+    if x2.shape[0] > rows_max or k != segs[0][0].shape[0]:
+        return None
+    sc = _small_m_scratch.get((x.device.index, getattr(_small_m_tls, "lane", 0)))
+    if sc is None:
+        return None
+    ys = [torch.empty((x2.shape[0], n), dtype = dt, device = x.device) for _, n, dt in segs]
+    ws = [w for w, _, _ in segs]
+    if nrm is not None:
+        nw, eps, bias, scale = nrm
+        if x2.dtype != torch.half or not ext.hgemv_small_multi_norm(x2, ws, ys, sc[0], sc[1], nw, eps, bias, scale):
+            return None
+    elif not ext.hgemv_small_multi(x2, ws, ys, sc[0], sc[1]):
+        return None
+    return [y.view(*x.shape[:-1], n) for y, (_, n, _) in zip(ys, segs)]
+
 
 class LinearFP16:
 
@@ -39,6 +156,7 @@ class LinearFP16:
         self.first_out_feature = first_out_feature
         self.out_dtype = out_dtype
         self.key = key
+        self.small_m_gemv = 0   # rows up to which forward takes ext.hgemv_small (Linear sets it per model)
 
         if self.weight.shape[0] == full_in_features and self.weight.shape[0] < in_features:
             self.weight = self.weight[first_in_feature : first_in_feature + in_features, :]
@@ -91,6 +209,12 @@ class LinearFP16:
             from ...util.tensor import g_tensor_cache
             weight = g_tensor_cache.get_bucketed(x.device, pinned.numel(), pinned.dtype, "fp16_pin_stage").view(pinned.shape)
             weight.copy_(pinned, non_blocking = True)
+        elif self.small_m_gemv >= x.shape[0]:
+            sc = _small_m_scratch.get((x.device.index, getattr(_small_m_tls, "lane", 0)))
+            if sc is not None and ext.hgemv_small(x, weight, y, sc[0], sc[1]):
+                if self.bias is not None:
+                    y += self.bias
+                return y.view(out_shape)
         if dtype == x.dtype:
             torch.matmul(x, weight, out = y)
         else:

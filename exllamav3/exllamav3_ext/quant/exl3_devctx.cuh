@@ -2,6 +2,9 @@
 
 #include <tuple>
 #include <mutex>
+#include <map>
+#include <cstdint>
+#include <cuda_runtime.h>
 #include "../arch.cuh"
 
 // Max allowable output size, in tiles. Used to allocate global lock buffer per device for sync across threadblocks
@@ -40,7 +43,9 @@ private:
     int smem_max[MAX_DEVICES] = {};
     void* locks[MAX_DEVICES] = {};
     void* ws[MAX_DEVICES] = {};
+    std::map<cudaStream_t, void*> stream_ws;
     std::mutex mtx;
+    void* ws_locked(int device);
 
 public:
     static DevCtx& instance();
@@ -53,6 +58,12 @@ public:
     // are written against. Use this for cudaFuncSetAttribute and launch parameters.
     int get_smem_request(int device);
     void* get_ws(int device);
+    // cuBLAS workspace for a GEMM enqueued on stream: the stream's own (set_stream_ws), else the
+    // device's. cuBLAS needs one workspace per stream when two streams may run GEMMs at once
+    void* get_ws(int device, cudaStream_t stream);
+    // Give a stream its own workspace (a side stream whose GEMMs overlap the main stream's).
+    // Allocates: call at load, outside graph capture. Idempotent per stream
+    void set_stream_ws(int device, cudaStream_t stream);
     int* get_locks(int device);
 
 private:
@@ -66,3 +77,5 @@ int g_get_num_sms(int device);
 int g_get_smem_max(int device);
 
 void prepare_ctx(int device);
+// Python: a stream (torch.cuda.Stream.cuda_stream) gets its own cuBLAS workspace (DevCtx::set_stream_ws)
+void set_stream_cublas_ws(int device, uintptr_t stream);

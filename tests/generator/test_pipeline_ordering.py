@@ -306,3 +306,35 @@ def test_plan_declines_a_draft_on_several_devices(draft):
 def test_plan_declines_a_draft_tied_to_the_target(cap):
     d = plan_model(["cuda:0"], caps = {cap: True})
     assert PrefillPipeline.plan(plan_model(["cuda:0", "cuda:1"]), None, d) is None
+
+
+def test_plan_takes_a_noop_prefill_drafter_without_a_draft_stage():
+    # Hy4-flash DFly2 under EXL3_HY4_PIPE_PREFILL=1: tied to the target, but its prefill does nothing
+    caps = {"load_with_target": True, "draft_uses_target_cache": True, "draft_prefill_noop": True}
+    d = plan_model(["cuda:0", "cuda:1"], caps = caps)
+    stages, stage = PrefillPipeline.plan(plan_model(["cuda:0", "cuda:1"]), None, d)
+    assert stage is None and [s[0] for s in stages] == [D0, D1]
+    # the cap off (the default): declined as before
+    d = plan_model(["cuda:0"], caps = dict(caps, draft_prefill_noop = False))
+    assert PrefillPipeline.plan(plan_model(["cuda:0", "cuda:1"]), None, d) is None
+    # still no TP drafter
+    d = plan_model(["cuda:0"], caps = caps)
+    d.loaded_tp = True
+    assert PrefillPipeline.plan(plan_model(["cuda:0", "cuda:1"]), None, d) is None
+
+
+def test_no_draft_stage_refuses_a_then_callback_and_a_draft_stash():
+    model = StubModel()
+    pipe = make(model)
+    called = []
+    with pytest.raises(RuntimeError, match = "then callback"):
+        pipe.prefill(torch.zeros(1, 4), chunk_params(0), "job", then = lambda p: called.append(p))
+    # nothing was issued: the pipeline is idle and the next chunk runs
+    assert not pipe.busy and not called
+    pipe.prefill(torch.zeros(1, 4), chunk_params(1), "job")
+    pipe.flush()
+    assert [e[1] for e in model.log if e[0] == D0] == [1]
+    state = SimpleNamespace(position = 0, checkpoint_size = 1, target = None, draft = object())
+    with pytest.raises(RuntimeError, match = "draft state"):
+        pipe.stash(state, "job")
+    pipe.close()

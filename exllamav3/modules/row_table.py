@@ -386,3 +386,34 @@ class RowTable:
             raise
         pin.held = False
         return out
+
+    @torch.inference_mode()
+    def gather_host(self, ids: torch.Tensor, n: int, resolve, out: torch.Tensor):
+        """
+        lookup() up to the stored rows, kept on the host: resolve + gather as lookup() does, then
+        the n stored rows in output order into out ((n, row_words) of row_dtype, typically a
+        slice of the caller's pinned buffer). For callers that upload the rows of several tables
+        at once and decode them on the device themselves (the Hy4 decode step graph). Nothing is
+        uploaded from the staging set here, so it needs no event.
+        """
+        entry = self._match(ids)
+        if entry is not None:
+            self._forget(entry)
+            self.prefetch_stats["hit"] += 1
+            pin = entry["pin"]
+        else:
+            self.prefetch_stats["miss"] += 1
+            pin = self._acquire_pin(n)
+        try:
+            U, in_order = entry["future"].result() if entry is not None else self._stage(ids, pin, resolve)
+            if in_order:
+                out.copy_(pin.packed[:n])
+            else:
+                torch.index_select(pin.packed[:U], 0, pin.inverse[:n], out = out)
+        except BaseException:
+            if entry is not None and not entry["future"].done():
+                self._pending.append(entry)
+            else:
+                pin.held = False
+            raise
+        pin.held = False

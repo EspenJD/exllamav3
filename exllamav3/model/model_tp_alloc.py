@@ -1,4 +1,5 @@
 from ..util.misc import ratio_split
+from .model_tp_plan import OUTPUT_PIN, TPPlanError, shard_table_from_plan, shard_table_hash
 import heapq
 
 
@@ -27,6 +28,8 @@ class TPAllocation:
         limit_key: str = None,
         max_devices: int = None,
         affinity_key: str = None,
+        pin: str | None = None,
+        even_split: bool = False,
     ):
         self.key = key
         self.channel_width = channel_width
@@ -44,6 +47,12 @@ class TPAllocation:
         # group leader) lands on: DSA "shared" indexer layers read the selection of the nearest
         # preceding "full" layer out of that layer's process
         self.affinity_key = affinity_key
+        # pin = "output": the component goes whole to the TP output device, whichever device that is
+        # (TR1: never a literal rank or device 0). even_split: the channels split evenly over the
+        # devices the component may use, not by their free memory (Hy4 dense / MoE / Engram halves)
+        assert pin in (None, OUTPUT_PIN), f"TPAllocation {key}: unknown pin {pin!r}"
+        self.pin = pin
+        self.even_split = even_split
 
         self.current_split = []
 
@@ -68,6 +77,7 @@ class TPAllocator:
         num_tokens: int,
         output_num_tokens: int,
         dev_limits: dict = None,
+        output_device: int | None = None,
     ):
         """
         Estimate and plan a tensor-parallel split across devices with uneven capacity.
@@ -89,6 +99,9 @@ class TPAllocator:
         self.estimate_overhead = None
         self.num_devices = None
         self.plan = None
+        # TP output device (pin = "output"); None outside a TP load
+        self.output_device = output_device
+        self.shard_table = None
 
 
     def initial_split(
@@ -119,7 +132,14 @@ class TPAllocator:
             dev_limit = self.dev_limits.get(c.limit_key) if c.limit_key else None
             if c.max_devices is not None:
                 dev_limit = c.max_devices if dev_limit is None else min(dev_limit, c.max_devices)
-            if c.affinity_key is not None and c.affinity_key in affinity_dev:
+            if c.pin == OUTPUT_PIN:
+                # Whole on the output device whatever the memory picture (as an affinity pin: the
+                # load's headroom checks catch a real shortfall)
+                d = self.output_device
+                if d is None or not 0 <= d < self.num_devices or max_mem[d] <= 0:
+                    raise TPPlanError(f"{c.key}: pinned to the output device, which is {d} (devices {active_devices})")
+                rem_mem_s = [max(r, 1) if i == d else 0 for i, r in enumerate(rem_mem_s)]
+            elif c.affinity_key is not None and c.affinity_key in affinity_dev:
                 # Pinned to the group leader's device, whatever the memory picture (the estimate
                 # then overshoots there and the load's headroom checks catch a real shortfall)
                 d = affinity_dev[c.affinity_key]
@@ -133,7 +153,8 @@ class TPAllocator:
 
             # Perform split
             channels = c.channels_to_split
-            split = ratio_split(channels, rem_mem_s, chunk_size = 1)
+            weights = [1 if r > 0 else 0 for r in rem_mem_s] if c.even_split else rem_mem_s
+            split = ratio_split(channels, weights, chunk_size = 1)
             c.current_split = split
             if c.affinity_key is not None and c.affinity_key not in affinity_dev:
                 owners = [i for i, s in enumerate(split) if s]
@@ -198,4 +219,17 @@ class TPAllocator:
                 idx_end += c.current_split[dev]
                 plan[dev][key] = (idx_beg * cw, idx_end * cw, c.channel_unit)
         self.plan = plan
+        # TR2: the explicit shard -> device table of this plan (same ranges), exported with it
+        self.shard_table = shard_table_from_plan(plan)
         return self.plan
+
+
+    def compile_shard_table(self) -> dict:
+        """The shard table of the compiled plan: {key: {unit, total, shards: [{shard, device, begin, end}]}}"""
+        if self.plan is None:
+            self.compile_tp_plan()
+        return self.shard_table
+
+
+    def shard_table_hash(self) -> str:
+        return shard_table_hash(self.compile_shard_table())

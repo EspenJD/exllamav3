@@ -274,6 +274,18 @@ the path wherever its hard constraints allow (testing).
 Weight-extraction strategy inside the fp16 GEMV kernel: `-1` picks per bitrate (default), `0`
 forces shuffle extraction, `1` forces shared-memory staging. Testing only.
 
+### `EXL3_FP16_SMALL_M_GEMV` (default: per model, `0`)
+
+Rows up to which plain fp16 `Linear` layers run the small-M GEMV kernel (`hgemv.cu`) instead of
+cuBLAS: fp32 accumulation, every weight load of a block issued up front, fixed-order split-k
+(deterministic, and a row's result does not depend on the other rows). A model opts in through
+its config (`fp16_small_m_gemv`; Hy4-flash sets `1`); the default `0` keeps cuBLAS. Set, this
+overrides the model: `0` turns it off, `1` to `4` takes it up to that many rows. Shapes the kernel
+does not cover (N not a multiple of 8, unaligned or non-contiguous weights, bf16) use cuBLAS
+regardless. Measured on the RTX PRO 6000 at one row: faster than cuBLAS on 15 of Hy4-flash's 17
+fp16 shapes (3072 x 640 8.7 -> 4.8 us, 16384 x 3072 61.5 -> 53.9 us, 3072 x 120832 466 -> 416 us),
+equal on 2; from 2 to 4 rows cuBLAS is faster on most shapes.
+
 ### `EXL3_INT8_GEMV` (default: `2`)
 
 Fused int8-activation GEMV for tensors quantized with the mul1 codebook: one cooperative launch
@@ -602,8 +614,10 @@ on every GPU here, so the default is no split. Testing knob only.
 
 Tile geometry of the fused decode MoE kernels (the bsz <= 8 path of `BlockSparseMLP`): `0` forces
 the narrow tile (32 columns per block, k split 16 ways), `1` the wide one (128 columns per block,
-4 x 4 warps). Unset picks per stage: wide on Ampere/Ada at every shape, on Blackwell only for
-k >= 4096 or k >= 2048 with 32 or more (token, expert) slots. Testing knob only.
+4 x 4 warps). Unset picks per stage: a geometry the model fixes (`BlockSparseMLP(coop_wide = (a, b))`,
+e.g. Hy4-flash's 1536-wide experts, where the wide tile is faster on Blackwell too), else wide on
+Ampere/Ada at every shape, on Blackwell only for k >= 4096 or k >= 2048 with 32 or more (token,
+expert) slots. Set, it wins over the model's choice. Testing knob only.
 
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 

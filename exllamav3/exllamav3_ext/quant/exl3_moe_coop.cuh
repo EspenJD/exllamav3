@@ -63,6 +63,8 @@ struct MoeCoopParams
     int ksplit_b;
     int dbg;                    // diagnostics (EXL3_MOE_COOP_DBG): 1 skip A epilogue, 2 skip B reduction
     int* runs;                  // run table (bsz > 1): [n_runs, -, run_start[slots_max + 1], order[slots_max]]
+    int* rdy;                   // (slots_max) act_out chunks done per slot (kernel A -> kernel B)
+    int* seen;                  // (slots_max) down blocks past the ready wait per slot (the last resets rdy)
     int slots_max;
     int rows_max;               // token rows the output scratch holds
     int n_local;                // entries in the pointer tables
@@ -75,6 +77,17 @@ struct MoeCoopParams
     // Shared expert (nullable): out += gate * sh_out, gate = sigmoid(x . sh_gate_w) or 1
     const float* sh_out;        // (bsz, H), row stride H
     const half* sh_gate_w;      // (H,) or null
+
+    // Tile geometry per stage (launcher only): 0 shape rule, 1 narrow, 2 wide. Set per model by
+    // BC_BlockSparseMLP::set_coop_wide; zero (prepare) keeps the rule
+    int tile_a;
+    int tile_b;
+
+    // Kernel B k-split per model (launcher only): 0 rule; k > 1 splits the down stage's k in k
+    // when its base grid is under 1.5 waves (bsz 1 on a top-16 MoE: one wave plus a small tail
+    // behind kernel A's last wave). Not bit-exact to the rule (FP32 partial order). Set per model
+    // by BC_BlockSparseMLP::set_coop_ksplit_b; zero (prepare) keeps the rule
+    int ksplit_b_pref;
 };
 
 // Launch with plain device pointers (called from BC_BlockSparseMLP). K: gate/up and down bit
@@ -151,9 +164,10 @@ void exl3_moe_coop
     const c10::optional<at::Tensor>& sh_gate_w
 );
 
-// Length of the int32 scratch for a module: completion counters + run table (slots_max =
-// MAX_BSZN * top_k)
+// Length of the int32 scratch for a module: completion counters + run table + per-slot ready /
+// seen counters (slots_max = MAX_BSZN * top_k). Zero once at allocation: every counter is reset
+// by the block that consumes it last
 inline int64_t exl3_moe_coop_ctr_len(int64_t slots_max, int64_t bsz_max, int64_t I, int64_t Ho)
 {
-    return slots_max * (I / 128) + bsz_max * (Ho / 128) + 2 + (slots_max + 1) + slots_max;
+    return slots_max * (I / 128) + bsz_max * (Ho / 128) + 2 + (slots_max + 1) + slots_max + 2 * slots_max;
 }

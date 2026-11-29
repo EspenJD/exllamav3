@@ -300,6 +300,10 @@ class Job:
         self.embeddings = embeddings or []
         self.alt_rope_freqs = None
         self.alt_rope_offset = 0
+        # 3D M-RoPE by absolute slot (cap mrope_positions, Hy4-flash vision): the prompt's int32 (3, L)
+        # rope table and its last image slot (-1 without images)
+        self.alt_rope_pos = None
+        self.hy4_last_mm_slot = -1
 
         # Pinned buffer for IDs during sampling, and its device-resident copy for the current step
         self.current_pinned_ids = None
@@ -1387,6 +1391,17 @@ class Job:
             )
             self.alt_rope_freqs = freqs
             self.alt_rope_offset = offset - ids.shape[-1]
+        elif self.embeddings and generator.model.caps.get("mrope_positions"):
+            # Hy4-flash (docs/vision-design.md 2.2): the table covers the prompt by absolute slot, so
+            # chunks need no MM alignment; past the prompt (decode, rewind replay) rope = slot + delta.
+            # MRopeError here rejects a prompt without HF-exact positions or one whose first decode slot
+            # would rope its own group from the table (VM3)
+            assert len(self.sequences) == 1, "image prompts: one sequence per job"
+            assert not generator.model.caps.get("atomic_mm_prefill"), "mrope_positions: no atomic MM prefill"
+            ids = self.sequences[0].sequence_ids.torch()
+            self.alt_rope_freqs = None
+            self.alt_rope_pos, self.alt_rope_offset, self.hy4_last_mm_slot = \
+                generator.model.mrope_positions(ids, self.embeddings)
         else:
             self.alt_rope_freqs = None
             self.alt_rope_offset = 0
@@ -1602,6 +1617,11 @@ class Job:
                     "inv_freq": self.alt_rope_freqs,
                     "mm_span_prefix": mm_span_prefix,
                 }
+                if self.alt_rope_pos is not None:
+                    # Hy4 image prompt: the chunk's rope rows come from the table (prompt slots) or
+                    # slot + delta (past it, rewind replay included: VM2)
+                    params["mrope_table"] = self.alt_rope_pos
+                    params["mrope_delta"] = self.alt_rope_offset
                 gen = self.generator
                 dm = gen.draft_model
                 if dm:
@@ -1612,7 +1632,10 @@ class Job:
                 to_output = gen.mtp_draft and not (dm is not None and dm.caps.get("draft_uses_target_cache"))
                 if to_output:
                     params["last_tokens_only"] = 1
-                then = partial(self.update_draft_from_prefill, seq, prefill_ids, prefill_start) if dm else None
+                # A drafter whose prefill does nothing (cap draft_prefill_noop) gets no callback: the
+                # pipeline then needs no draft stage (and refuses a callback it would drop)
+                then = partial(self.update_draft_from_prefill, seq, prefill_ids, prefill_start) \
+                    if dm and not dm.caps.get("draft_prefill_noop") else None
                 if gen.pipeline is not None and len(self.sequences) == 1:
                     gen.pipeline.prefill(prefill_ids, params, self, to_output, then)
                 else:

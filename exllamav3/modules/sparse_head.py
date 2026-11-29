@@ -109,7 +109,7 @@ class SparseHead:
             next step's lookup. Its width may differ from the head's input width
         """
         self.linear = linear
-        self.device = linear.device
+        self.device = torch.device("cuda", linear.device) if isinstance(linear.device, int) else torch.device(linear.device)
         self.k = linear.in_features
         self.capacity = min(capacity, vocab_size)
         self.vocab_size = vocab_size
@@ -189,6 +189,8 @@ class SparseHead:
         """Grow the column buffer (and bias) to hold n columns, in _ALLOC_STEP multiples up to the capacity"""
         if n <= self.n_alloc:
             return
+        if self.weight is not None and torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
         # Rounded to the fused kernel's 128-column tiles (the buffer may run past the capacity; those
         # columns are never active)
         n_alloc = (min(self.capacity, (n + _ALLOC_STEP - 1) // _ALLOC_STEP * _ALLOC_STEP) + 127) // 128 * 128
@@ -225,20 +227,21 @@ class SparseHead:
         n_active = self.n_active
         self.n_active = max(n_active, 1)
         try:
-            def timed(fn, iters = 10):
-                for _ in range(3):
-                    fn()
-                torch.cuda.synchronize(self.device)
-                t0 = time.perf_counter()
-                for _ in range(iters):
-                    fn()
-                torch.cuda.synchronize(self.device)
-                return time.perf_counter() - t0
-            self.fused = True
-            t_fused = timed(lambda: self.argmax(x))
-            self.fused = False
-            t_torch = timed(lambda: self.argmax(x))
-            self.fused = t_fused <= t_torch
+            with torch.cuda.device(self.device):
+                def timed(fn, iters = 10):
+                    for _ in range(3):
+                        fn()
+                    torch.cuda.synchronize(self.device)
+                    t0 = time.perf_counter()
+                    for _ in range(iters):
+                        fn()
+                    torch.cuda.synchronize(self.device)
+                    return time.perf_counter() - t0
+                self.fused = True
+                t_fused = timed(lambda: self.argmax(x))
+                self.fused = False
+                t_torch = timed(lambda: self.argmax(x))
+                self.fused = t_fused <= t_torch
         finally:
             self.n_active = n_active
 
@@ -413,8 +416,9 @@ class SparseHead:
         n_active = self.n_active
         self.n_active = max(n_active, 1)      # the sparse GEMM reads the allocated buffer whatever its content
         try:
-            self.t_full = timed(full)
-            self.t_sparse = timed(lambda: self.argmax(x))
+            with torch.cuda.device(self.device):
+                self.t_full = timed(full)
+                self.t_sparse = timed(lambda: self.argmax(x, use_alloc = True))
         finally:
             self.n_active = n_active
 
@@ -478,7 +482,7 @@ class SparseHead:
 
     # Argmax
 
-    def _logits(self, x: torch.Tensor) -> torch.Tensor:
+    def _logits(self, x: torch.Tensor, use_alloc: bool = False) -> torch.Tensor:
         """
         fp32 logits (rows, n_alloc) over the subset for x (rows, k), unfilled columns at -inf. fp32 like the
         full head's output: fp16 would turn its near-ties into exact ties
@@ -491,7 +495,9 @@ class SparseHead:
         ext.hgemm(x, self.weight, logits)
         if self.bias is not None:
             logits += self.bias
-        if n < self.n_alloc:
+        if use_alloc:
+            logits = torch.where(self.cols[:self.n_alloc] >= 0, logits, float("-inf"))
+        elif n < self.n_alloc:
             logits[:, n:] = float("-inf")
         return logits
 
@@ -508,7 +514,7 @@ class SparseHead:
         return v
 
 
-    def argmax(self, x: torch.Tensor, embedding: bool = False):
+    def argmax(self, x: torch.Tensor, embedding: bool = False, use_alloc: bool = False):
         """
         Greedy token per position over the subset, with the winning logit as confidence; with embedding = True
         also the winners' embedding rows (None when no embedding is mirrored). One or two rows take the fused
@@ -518,7 +524,8 @@ class SparseHead:
         x = x.reshape(-1, x.shape[-1])
         m = x.shape[0]
         want_emb = embedding and self.emb_rows is not None
-        if self.fused and m <= 2 and x.dtype == torch.half and self.n_active > 0:
+        n_lim = self.n_alloc if use_alloc else self.n_active
+        if self.fused and m <= 2 and x.dtype == torch.half and n_lim > 0:
             if x.shape[-1] < self.k:
                 x = torch.nn.functional.pad(x, (0, self.k - x.shape[-1]))
             x = x.contiguous()
@@ -526,11 +533,11 @@ class SparseHead:
             conf = torch.empty((m,), dtype = torch.float, device = self.device)
             emb = torch.empty((m, self.emb_dim), dtype = torch.half, device = self.device) if want_emb else None
             ext.sparse_head_argmax(
-                x, self.weight, self.bias, self.n_active, self.cols, ids, conf, self._scratch,
+                x, self.weight, self.bias, n_lim, self.cols, ids, conf, self._scratch,
                 self.emb_rows if want_emb else None, emb,
             )
         else:
-            conf, idx = torch.max(self._logits(x), dim = -1)
+            conf, idx = torch.max(self._logits(x, use_alloc = use_alloc), dim = -1)
             ids = self.cols[idx]
             emb = self.emb_rows[idx] if want_emb else None
         ids, conf = ids.view(shape), self._transform(conf).view(shape)

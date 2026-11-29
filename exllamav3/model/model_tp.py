@@ -15,6 +15,10 @@ from .model_tp_fn import *
 import uuid
 from ..util import log_tp, global_t0
 from ..tokenizer.mm_embedding import send_embeddings
+from .model_tp_plan import (
+    TP_TENSOR_PARAMS, TP_OBJECT_PARAMS, TP_PLAIN_PARAMS, TP_MAIN_ONLY_PARAMS, TPPlanError, check_plain_param,
+    export_object, shard_table_hash, compare_traces,
+)
 
 
 def _find_raw_tensor(obj, path = "args"):
@@ -49,6 +53,7 @@ def _check_command(fn, args):
 
 cleanupper = Cleanupper()
 DISPATCH_TIMEOUT = 20
+LOAD_DISPATCH_TIMEOUT = 180
 
 class Model_TPMixin:
 
@@ -67,6 +72,13 @@ class Model_TPMixin:
         # command yet when forward_tp returns
         self.tp_pending_acks = []
         self.tp_pending_refs = None
+        # TR2: the allocator's shard -> device table of the loaded plan and its hash (all ranks agree)
+        self.shard_table = None
+        self.shard_hash = None
+        self.tp_selftest_result = None
+        # F2: fail-stop latch set on a timeout, deferred-ack error, or forward dispatch error; every later TP
+        # dispatch raises while set so ranks can never pair collectives one pass apart
+        self.tp_fault = None
 
     def create_tp_context(self, tp_backend: str):
         """
@@ -92,6 +104,7 @@ class Model_TPMixin:
 
         # Backend args
         self.tp_backend = tp_backend
+        self.tp_fault = None
         master_addr = os.environ.get("EXLLAMA_MASTER_ADDR", "127.0.0.1")
         master_port = os.environ.get("EXLLAMA_MASTER_PORT", find_free_port())
         match tp_backend:
@@ -148,6 +161,7 @@ class Model_TPMixin:
                     )
                 )
                 self.mp_children[device].start()
+                self.mp_child_conn[device].close()
 
         # Install exit hook to avoid child processes hanging if main process exits before unloading model
         cleanupper.register_atexit(self.destroy_tp_context)
@@ -193,6 +207,9 @@ class Model_TPMixin:
             if child.is_alive():
                 log_tp(None, f"Terminating child, device {device}")
                 child.terminate()
+                child.join(timeout = 0.5)
+                if child.is_alive():
+                    child.kill()
             child_conn.close()
             parent_conn.close()
             log_tp(None, f"Closed connections, device {device}")
@@ -209,6 +226,29 @@ class Model_TPMixin:
         log_tp(None, "Destroyed TP context")
 
 
+    def _tp_check_fault(self):
+        if self.tp_fault is not None:
+            raise RuntimeError(
+                f"TP model is faulted and cannot dispatch further work: "
+                f"{type(self.tp_fault).__name__}: {self.tp_fault}"
+            ) from self.tp_fault
+
+    def _tp_latch_fault(self, exc: Exception):
+        if self.tp_fault is None:
+            self.tp_fault = exc
+
+    def _check_p2p_fault(self):
+        if not self.mp_parent_conn or self.tp_output_device is None:
+            return
+        ctx = self.tp_output_context()
+        backend = ctx.get("backend") if ctx is not None else None
+        check = getattr(backend, "p2p_fault", None)
+        msg = check() if check is not None else None
+        if msg:
+            err = TimeoutError(msg)
+            self._tp_latch_fault(err)
+            raise err
+
     def tp_drain_acks(self):
         """
         Collect deferred per-forward acks from child workers before touching the pipes or the shared
@@ -216,29 +256,40 @@ class Model_TPMixin:
         flight so the main process can launch sampling work on the output device while the children
         finish their module walks; the acks must be in before the next dispatch reuses the pipes and
         before prepare_inputs_for_tp resets the arena the stragglers may still be reading from.
-        Child exceptions from the deferred pass surface here.
+        Child exceptions from the deferred pass surface here and latch tp_fault (F2).
         """
+        self._tp_check_fault()
         pending, self.tp_pending_acks = self.tp_pending_acks, []
+        err = None
         for device in pending:
-            r = self.tp_worker_result(device)
-            assert r is None, "TP logic error"
+            try:
+                r = self.tp_worker_result(device)
+                if r is not None:
+                    raise RuntimeError(f"TP logic error: unexpected deferred ack {r!r} from device {device}")
+            except Exception as e:
+                err = err or e
         # All children have consumed the deferred pass's command; shared storages may be released
         self.tp_pending_refs = None
+        if err is not None:
+            self._tp_latch_fault(err)
+            raise err
 
 
-    def tp_worker_dispatch_single(self, device, fn, args):
+    def tp_worker_dispatch_single(self, device, fn, args, timeout: float = DISPATCH_TIMEOUT):
         """
-        Dispatch single function call to child and get return value
+        Dispatch single function call to child and get return value (waits up to timeout seconds)
         """
         self.tp_drain_acks()
         conn = self.mp_parent_conn[device]
         if not isinstance(conn, PseudoParentConn):
             _check_command(fn, args)
         conn.send((fn, args))
-        if conn.poll(DISPATCH_TIMEOUT):
+        if conn.poll(timeout):
             result = conn.recv()
         else:
-            raise TimeoutError("Timed out waiting for worker")
+            err = TimeoutError(f"Timed out waiting for worker (device {device}, {timeout} s)")
+            self._tp_latch_fault(err)
+            raise err
         if isinstance(result, Exception):
             raise result
         return result
@@ -255,15 +306,18 @@ class Model_TPMixin:
         conn.send((fn, args))
 
 
-    def tp_worker_result(self, device):
+    def tp_worker_result(self, device, timeout: float = DISPATCH_TIMEOUT):
         """
-        Await and return result from child function, and propagate any exceptions to main process
+        Await and return result from child function (up to timeout seconds), and propagate any exceptions to
+        main process
         """
         conn = self.mp_parent_conn[device]
-        if conn.poll(DISPATCH_TIMEOUT):
+        if conn.poll(timeout):
             result = conn.recv()
         else:
-            raise TimeoutError("Timed out waiting for worker")
+            err = TimeoutError(f"Timed out waiting for worker (device {device}, {timeout} s)")
+            self._tp_latch_fault(err)
+            raise err
         if isinstance(result, Exception):
             raise result
         return result
@@ -289,7 +343,7 @@ class Model_TPMixin:
             conn.send((fn, d_args))
 
 
-    def tp_worker_wait_multi(self, active_devices: list[int]):
+    def tp_worker_wait_multi(self, active_devices: list[int], timeout: float = DISPATCH_TIMEOUT):
         """
         Wait for a previously dispatched multi-worker call and return results in device order.
 
@@ -299,11 +353,11 @@ class Model_TPMixin:
         """
         r = []
         for device in active_devices:
-            r.append(self.tp_worker_result(device))
+            r.append(self.tp_worker_result(device, timeout = timeout))
         return r
 
 
-    def tp_worker_dispatch_wait_multi(self, active_devices: list[int], fn, args, dev_args: list | None = None):
+    def tp_worker_dispatch_wait_multi(self, active_devices: list[int], fn, args, dev_args: list | None = None, timeout: float = DISPATCH_TIMEOUT):
         """
         Dispatch a function to multiple workers and wait for all corresponding results.
 
@@ -311,7 +365,7 @@ class Model_TPMixin:
         last for both dispatch and result collection.
         """
         self.tp_worker_dispatch_multi(active_devices, fn, args, dev_args)
-        return self.tp_worker_wait_multi(active_devices)
+        return self.tp_worker_wait_multi(active_devices, timeout = timeout)
 
 
     def tp_cache_page_copy(self, cache_id: int, from_page: int, to_page: int, num_tokens: int):
@@ -357,16 +411,69 @@ class Model_TPMixin:
 
     def tp_dispatch_all(self, func, args):
         """
-        Run the same worker function on every active TP device and require all workers to complete.
+        Run the same worker function on every active TP device and require all workers to complete; returns the
+        results in self.active_devices order (callers that only need completion ignore them).
 
         self.active_devices keeps the output device last. Since that device is executed synchronously in the main
         process, this order gives child workers a chance to enter any collective/barrier before the main process
         does.
         """
+        self._tp_check_fault()
         for device in self.active_devices:
             self.tp_worker_dispatch(device, func, args)
+        # Read every rank's result before raising, so one failing rank leaves no unread result in the
+        # other pipes (the next dispatch would take it for its own)
+        results, error = [], None
         for device in self.active_devices:
-            self.tp_worker_result(device)
+            try:
+                results.append(self.tp_worker_result(device))
+            except Exception as e:
+                results.append(e)
+                error = error or e
+        if error is not None:
+            raise error
+        return results
+
+
+    def tp_dispatch_collect(self, func, args) -> dict:
+        """tp_dispatch_all with the results keyed by device (per-rank stats: hy4serve, gates)"""
+        return dict(zip(self.active_devices, self.tp_dispatch_all(func, args)))
+
+
+    def tp_output_context(self) -> dict:
+        """The output rank's local context (TR1: the output device, whichever GPU it is). It runs in this
+        process (PseudoParentConn), so its modules, cache layers and recurrent states are live objects here"""
+        assert self.loaded_tp or self.mp_parent_conn, "no TP context"
+        return self.mp_parent_conn[self.tp_output_device].local_context
+
+
+    def tp_selftest(self, keys: list[str] | None = None) -> list[dict]:
+        """
+        TR3: run the layout self-test (mp_tp_selftest) on every rank; raise on a layout or order mismatch or on
+        ranks that disagree about the shard table. The native backend's all-reduce needs the CPU reduce helper
+        """
+        native = self.tp_backend == "native"
+        if native:
+            self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
+        res = self.tp_worker_dispatch_wait_multi(self.active_devices, mp_tp_selftest, (keys,), timeout = LOAD_DISPATCH_TIMEOUT)
+        if native:
+            self.tp_worker_result(-1)
+        errors = [e for r in res for e in r["errors"]]
+        hashes = {r["device"]: r["shard_hash"] for r in res}
+        if len(set(hashes.values())) != 1 or (self.shard_hash is not None and self.shard_hash not in hashes.values()):
+            errors.append(f"shard table hashes differ across ranks: {hashes} (main {self.shard_hash})")
+        self.tp_selftest_result = res
+        if errors:
+            raise TPPlanError("TP load self-test failed (TR3):\n  " + "\n  ".join(errors))
+        return res
+
+
+    def tp_collective_report(self, reset: bool = False) -> dict:
+        """TR4 / gate G1: per-rank collective traces compared pass by pass (kind, dtype, bytes), fp32
+        all-reduces counted, native fallbacks of the nccl backend listed. problems empty = ranks agree"""
+        per = self.tp_dispatch_collect(mp_coll_trace, (reset,))
+        traces = {d: r["trace"] for d, r in per.items() if r["trace"] is not None}
+        return {"ranks": per, "problems": compare_traces(traces) if traces else ["collective trace is off"]}
 
 
     def tp_dispatch_master(self, func, args):
@@ -538,7 +645,16 @@ class Model_TPMixin:
         tp_backend: str,
         verbose: bool,
         tp_options: dict,
+        export_state_layers: set[int] | None = None,
+        attached_tp: list | None = None,
     ):
+        """
+        export_state_layers: layers a draft model taps (their exported states stay allocated through a forward;
+        every rank holds the full residual stream, the output rank's copies are the ones the drafter reads, so
+        the budget is reserved there). attached_tp: modules of a drafter that loads with this model and runs
+        whole on the output rank (caps tp_output_rank_only): loaded on the output device in this process before
+        the free VRAM is measured, so the split sees exactly what they take
+        """
         assert use_per_device is None or reserve_per_device is None
         if dev_limits is None: dev_limits = {}
 
@@ -569,6 +685,10 @@ class Model_TPMixin:
         self.active_devices = active_devices
         self.create_tp_context(tp_backend)
 
+        # A drafter that runs whole on the output rank: its modules load on the output device first
+        if attached_tp:
+            self._load_attached(attached_tp, torch.device("cuda", self.tp_output_device), max_chunk_size)
+
         # Split model
         num_devices = max(self.active_devices) + 1
         max_mem = [0] * num_devices
@@ -581,21 +701,39 @@ class Model_TPMixin:
                 free = use_per_device[device]
             max_mem[device] = free
 
-        # Define TP split
+        # Output-rank reservation: the tapped layers' exported states (FP16, one chunk each)
+        if export_state_layers:
+            out_reserve = len(export_state_layers) * max_chunk_size * config.hidden_size * 2
+            max_mem[self.tp_output_device] = max(1, max_mem[self.tp_output_device] - out_reserve)
+
+        # Define TP split. A module (or submodule) with tp_pin = "output" goes whole to the output device (TR1)
         components = []
         for m in modules:
-            components += m.make_tp_allocation(tp_options)
+            pins = {s.key: s.tp_pin for s in m if getattr(s, "tp_pin", None) is not None}
+            allocs = m.make_tp_allocation(tp_options)
+            for t in allocs:
+                if t.key in pins:
+                    t.pin = pins[t.key]
+            components += allocs
         allocator = TPAllocator(
             components,
             num_tokens = max_chunk_size,
             output_num_tokens = max_output_size,
             dev_limits = dev_limits,
+            output_device = self.tp_output_device,
         )
         allocator.initial_split(max_mem)
         if verbose:
             allocator.print_split()
         self.plan = allocator.compile_tp_plan()
-        self.tp_worker_dispatch_wait_multi(self.active_devices, mp_set_plan, (self.plan, self.active_devices))
+        # TR2: the explicit shard table goes with the plan; every rank hashes what it received
+        self.shard_table = allocator.compile_shard_table()
+        self.shard_hash = shard_table_hash(self.shard_table)
+        hashes = self.tp_worker_dispatch_wait_multi(
+            self.active_devices, mp_set_plan, (self.plan, self.active_devices, self.shard_table))
+        if any(h != self.shard_hash for h in hashes):
+            raise TPPlanError(f"TP load: shard table hashes differ across ranks {dict(zip(self.active_devices, hashes))}, "
+                              f"main {self.shard_hash}")
 
         # Distribution pipeline
         producer = SMProducer()
@@ -614,21 +752,27 @@ class Model_TPMixin:
                 if callback_sync: callback_sync(idx, len(modules))
                 if generator: yield idx, len(modules)
 
+                # Modules with cap tp_export_unloaded export from the tensor collection without a CPU load
+                # (the Hy4 Engram tables: each rank reads its own rows from the file, never through here)
+                unloaded = module.caps.get("tp_export_unloaded", False)
+
                 # Load module to CPU
-                defer = module.can_defer_load()
-                if defer:
-                    config.stc.begin_deferred_load()
-                module.load(torch.device("cpu"))
-                if defer:
-                    config.stc.end_deferred_load()
+                if not unloaded:
+                    defer = module.can_defer_load()
+                    if defer:
+                        config.stc.begin_deferred_load()
+                    module.load(torch.device("cpu"))
+                    if defer:
+                        config.stc.end_deferred_load()
 
                 # Do module-specific device/process split
                 exported = module.tp_export(self.plan, producer)
-                self.tp_worker_dispatch_wait_multi(self.active_devices, mp_model_append, (exported,))
+                self.tp_worker_dispatch_wait_multi(self.active_devices, mp_model_append, (exported,), timeout = LOAD_DISPATCH_TIMEOUT)
                 producer.clear()
 
                 # Release loaded module
-                module.unload()
+                if not unloaded:
+                    module.unload()
 
                 # Progress and callbacks per fully loaded module
                 progress.update(idx + 1)
@@ -646,6 +790,9 @@ class Model_TPMixin:
         producer.close()
 
         config.stc.close()
+
+        # TR3: every collective path the model uses, checked with known patterns before the first forward
+        self.tp_selftest()
         self.loaded_tp = True
 
         if 'yield' in locals():
@@ -658,6 +805,9 @@ class Model_TPMixin:
         self.destroy_tp_context()
         self.loaded_tp = False
         self.tp_output_device = None
+        self.shard_table = None
+        self.shard_hash = None
+        self.tp_fault = None
         cleanupper.unregister_atexit(self.destroy_tp_context)
 
 
@@ -695,6 +845,26 @@ class Model_TPMixin:
             reserve["recurrent_states"] = params["recurrent_states"]
             params["recurrent_states"] = [(rs.tp_export() if rs is not None else None) for rs in p]
 
+        # Architecture params (model_tp_plan.TP_*_PARAMS): tensors through the arena, objects as their
+        # plain-data export (rebuilt on each rank against its own state), plain values as they are (checked).
+        # Main-process-only params stay here: held in reserve, restored after the forward
+        for main_param in TP_MAIN_ONLY_PARAMS:
+            if main_param in params:
+                reserve[main_param] = params.pop(main_param)
+        for plain_param in TP_PLAIN_PARAMS:
+            if plain_param in params:
+                check_plain_param(plain_param, params[plain_param])
+        for tensor_param in TP_TENSOR_PARAMS:
+            p = params.get(tensor_param)
+            if isinstance(p, torch.Tensor):
+                reserve.setdefault(tensor_param, p)
+                params[tensor_param] = self.tp_producer.send(p.cpu().contiguous())
+        for object_param in TP_OBJECT_PARAMS:
+            p = params.get(object_param)
+            if p is not None:
+                reserve.setdefault(object_param, p)
+                params[object_param] = export_object(p)
+
         return self.tp_producer.send(x), reserve
 
 
@@ -710,6 +880,16 @@ class Model_TPMixin:
                     orig.tp_readback(exp)
 
 
+    def _tp_need_cpu_reduce(self) -> bool:
+        if os.environ.get("EXL3_TP_CPU_REDUCE") == "1":
+            return True
+        if self.tp_backend != "nccl" or self.tp_output_device is None:
+            return True
+        conn = self.mp_parent_conn[self.tp_output_device] if self.mp_parent_conn else None
+        b = conn.local_context.get("backend") if conn is not None and hasattr(conn, "local_context") else None
+        return not (bool(getattr(b, "strict", False)) and not getattr(b, "fallbacks", None))
+
+
     def prefill_tp(
         self,
         x: torch.Tensor,
@@ -717,8 +897,14 @@ class Model_TPMixin:
         last_kv_module_idx: int,
         modules: list,
     ):
-        self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
-
+        self._tp_check_fault()
+        need_cpu = self._tp_need_cpu_reduce()
+        if need_cpu:
+            self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
+            sent = [-1]
+        else:
+            self.tp_drain_acks()
+            sent = []
         x, reserve = self.prepare_inputs_for_tp(x, params)
         # active_devices order sends work to spawned CUDA workers first and the main-process output device last.
         # mp_model_forward enters backend barriers, so dispatching the synchronous pseudo-worker early would block
@@ -728,21 +914,28 @@ class Model_TPMixin:
         args = (x, params, last_kv_module_idx, True, None)
         _check_command(mp_model_forward, args)
         msg = ForkingPickler.dumps((mp_model_forward, args))
-        for device in self.active_devices:
-            if device == self.tp_output_device:
-                self.tp_worker_dispatch(device, mp_model_forward, args)
-            else:
-                self.mp_parent_conn[device].send_bytes(msg)
-        # Same deferred-ack scheme as forward_tp: only the inline pseudo-worker's result is
-        # consumed here, child acks drain at the next dispatch
-        r = self.tp_worker_result(self.tp_output_device)
-        assert r is None, "TP logic error"
-        self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
-        self.tp_pending_acks.append(-1)
-        # See forward_tp: the exported recurrent-state handles must outlive the deferred acks
-        self.tp_pending_refs = (args, params.get("recurrent_states"))
-        self.restore_tp_params(params, reserve)
-        return None
+        refs = (args, params.get("recurrent_states"))
+        try:
+            for device in self.active_devices:
+                if device == self.tp_output_device:
+                    self.tp_worker_dispatch(device, mp_model_forward, args)
+                else:
+                    self.mp_parent_conn[device].send_bytes(msg)
+                    sent.append(device)
+            # Same deferred-ack scheme as forward_tp: only the inline pseudo-worker's result is
+            # consumed here, child acks drain at the next dispatch
+            r = self.tp_worker_result(self.tp_output_device)
+            if r is not None:
+                raise RuntimeError(f"TP logic error: unexpected prefill result {r!r}")
+            self._check_p2p_fault()
+            return None
+        except Exception as e:
+            self._tp_latch_fault(e)
+            raise
+        finally:
+            self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device and d in sent] + ([-1] if need_cpu else [])
+            self.tp_pending_refs = refs
+            self.restore_tp_params(params, reserve)
 
 
     def forward_tp(
@@ -752,11 +945,17 @@ class Model_TPMixin:
         last_kv_module_idx: int,
         modules: list,
     ):
+        self._tp_check_fault()
         # Warmup passes run without collectives (see Model.warmup), so the CPU reduce helper
         # stays out of it: it would sit waiting for reduce jobs nobody pushes
         warmup = bool(params.get("tp_warmup"))
-        if not warmup:
+        need_cpu = (not warmup) and self._tp_need_cpu_reduce()
+        sent = []
+        if need_cpu:
             self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
+            sent.append(-1)
+        else:
+            self.tp_drain_acks()
 
         x, reserve = self.prepare_inputs_for_tp(x, params)
         # Keep the output-device pseudo-worker last for the same reason as prefill_tp(): its send() path executes
@@ -765,25 +964,34 @@ class Model_TPMixin:
         args = (x, params, last_kv_module_idx, False, None)
         _check_command(mp_model_forward, args)
         msg = ForkingPickler.dumps((mp_model_forward, args))
-        for device in self.active_devices:
-            if device == self.tp_output_device:
-                self.tp_worker_dispatch(device, mp_model_forward, args)
-            else:
-                self.mp_parent_conn[device].send_bytes(msg)
-        # The output-device pseudo-worker ran inline during the dispatch loop above, so its result
-        # is already buffered. The child ranks' None acks (and the CPU helper's) are left in flight
-        # and drained at the next dispatch, letting the caller queue sampling work on the output
-        # device while the child processes finish their module walks
-        out = self.tp_worker_result(self.tp_output_device)
-        assert out is not None, "TP logic error"
-        self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
-        if not warmup:
-            self.tp_pending_acks.append(-1)
-        # Pin the exported recurrent-state handles too: restore_tp_params swaps them out of the
-        # params dict in place, so holding args alone would not keep their shared storages alive
-        self.tp_pending_refs = (args, params.get("recurrent_states"))
-        self.restore_tp_params(params, reserve)
-        return out
+        refs = (args, params.get("recurrent_states"))
+        try:
+            for device in self.active_devices:
+                if device == self.tp_output_device:
+                    self.tp_worker_dispatch(device, mp_model_forward, args)
+                else:
+                    self.mp_parent_conn[device].send_bytes(msg)
+                    sent.append(device)
+            # The output-device pseudo-worker ran inline during the dispatch loop above, so its result
+            # is already buffered. The child ranks' None acks (and the CPU helper's) are left in flight
+            # and drained at the next dispatch, letting the caller queue sampling work on the output
+            # device while the child processes finish their module walks
+            out = self.tp_worker_result(self.tp_output_device)
+            if out is None:
+                raise RuntimeError("TP logic error: forward_tp returned None")
+            self._check_p2p_fault()
+            return out
+        except Exception as e:
+            self._tp_latch_fault(e)
+            raise
+        finally:
+            self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device and d in sent]
+            if need_cpu:
+                self.tp_pending_acks.append(-1)
+            # Pin the exported recurrent-state handles too: restore_tp_params swaps them out of the
+            # params dict in place, so holding args alone would not keep their shared storages alive
+            self.tp_pending_refs = refs
+            self.restore_tp_params(params, reserve)
 
 
     def tp_rotate_cache_pages(self, cache_id: int, all_rotations: torch.Tensor):

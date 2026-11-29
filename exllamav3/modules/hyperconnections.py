@@ -21,6 +21,8 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # finalize. Bit-identical to the unfused launches; EXL3_HC_FOLD selects (per-backend default in util/backend.py)
 _hc_fold = HC_FOLD
 _HC_FOLD_MAX_R = 32
+# Rows per hc kernel launch: the hc_mix.cu kernels put the row index in gridDim.y
+HC_MAX_ROWS = 65535
 
 
 def hc_flush(params: dict):
@@ -845,6 +847,12 @@ class HyperHead(Module):
         b, s, H, D = x.shape
         if H == 4 and x.dtype == torch.float and D % 4 == 0 and x.is_contiguous():
             R = b * s
+            if R > HC_MAX_ROWS:
+                # ext.hc_head launches one grid row per token (gridDim.y <= 65,535): a longer
+                # forward goes in row blocks (each block's result is scratch, so copied out)
+                xf = x.view(1, R, H, D)
+                return torch.cat([self.forward(xf[:, a : a + HC_MAX_ROWS], params, out_dtype).clone()
+                                  for a in range(0, R, HC_MAX_ROWS)], dim = 1).view(b, s, D)
             chunks = ext.hc_mix_num_chunks(R, H * D)
             # Decode-class row counts take the static workspaces (same rule as _mix); prefill
             # chunks allocate per call, or the collapsed rows alone would pin 64 MiB per device

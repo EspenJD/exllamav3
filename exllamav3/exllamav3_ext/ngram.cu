@@ -5,6 +5,9 @@
 #include <pybind11/pybind11.h>
 #ifndef _WIN32
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/uio.h>
+#include <cerrno>
 #endif
 #include <algorithm>
 #include <thread>
@@ -255,6 +258,70 @@ GatherPool* gather_pool()
     return pool;
 }
 
+// Decode-sized gathers first read every run on the calling thread without blocking: preadv2 with
+// RWF_NOWAIT (Linux 4.14+) copies a run that is in the page cache (~1 us per row) and fails with
+// EAGAIN otherwise. A warm 16-row gather then needs no pool round trip (worker wake-up costs ~50 us
+// per call, measured on Blackwell); only the runs that miss go to the pool, all in flight at
+// once. The bytes are the same either way. Above NOWAIT_MAX_RUNS runs the pool's parallel copies
+// win (warm, one call: 16 rows 11 us in line; 96 rows 62 us in line vs 80 us for 97 in the pool),
+// so those gathers (bsz >= 7 decode, prefill) go straight to it, and so do gathers of more than
+// NOWAIT_MAX_BYTES (long runs of large rows: the copies are better spread over the pool).
+#define NOWAIT_MAX_RUNS 96
+#define NOWAIT_MAX_BYTES (1 << 20)
+
+// fds whose file system refused RWF_NOWAIT (EOPNOTSUPP / ENOSYS / EPERM, e.g. overlayfs): their
+// gathers skip the in-line pass. Slots hold fd + 1 and fill in order; no lock: a reader that misses
+// a slot being filled, a full table or a closed and reused fd number only costs the failed call
+// again or the pool path, never other bytes.
+#define NOWAIT_REFUSED_SLOTS 16
+std::atomic<int> nowait_refused[NOWAIT_REFUSED_SLOTS];     // zero-initialized: empty
+
+bool nowait_refused_fd(int fd)
+{
+    for (auto& r : nowait_refused)
+    {
+        int v = r.load(std::memory_order_relaxed);
+        if (!v) return false;
+        if (v == fd + 1) return true;
+    }
+    return false;
+}
+
+void nowait_refuse_fd(int fd)
+{
+    for (auto& r : nowait_refused)
+    {
+        int e = 0;
+        if (r.compare_exchange_strong(e, fd + 1, std::memory_order_relaxed) || e == fd + 1) return;
+    }
+}
+
+enum NowaitResult { NOWAIT_HIT, NOWAIT_MISS, NOWAIT_REFUSED };
+
+NowaitResult read_run_nowait(GatherCtx* c, int64_t i0, int64_t i1)
+{
+#ifdef RWF_NOWAIT
+    int64_t off = c->base_offset + (c->up[i0] - c->uid_base) * c->row_bytes;
+    int64_t nbytes = (i1 - i0) * c->row_bytes;
+    uint8_t* dst = c->op + i0 * c->row_bytes;
+    int64_t pos = 0;
+    while (pos < nbytes)
+    {
+        struct iovec iov { dst + pos, (size_t) (nbytes - pos) };
+        ssize_t got = preadv2(c->fd, &iov, 1, (off_t) (off + pos), RWF_NOWAIT);
+        if (got > 0) { pos += got; continue; }
+        if (got < 0 && (errno == EOPNOTSUPP || errno == ENOSYS || errno == EPERM)) return NOWAIT_REFUSED;
+        // EAGAIN: (part of) the run is not cached; EINTR, EOF, any other error: the blocking read
+        // decides (and reports a short read)
+        return NOWAIT_MISS;
+    }
+    return NOWAIT_HIT;
+#else
+    (void) c; (void) i0; (void) i1;
+    return NOWAIT_REFUSED;
+#endif
+}
+
 }  // namespace
 
 void ngram_gather_cpu
@@ -300,6 +367,33 @@ void ngram_gather_cpu
         TORCH_CHECK(!ctx.failed.load(), "ngram_gather_cpu: short read");
         return;
     }
+
+#ifdef RWF_NOWAIT
+    if (n_runs <= NOWAIT_MAX_RUNS && U * row_bytes <= NOWAIT_MAX_BYTES && !nowait_refused_fd(ctx.fd))
+    {
+        // page-cache hits in line, misses (one span per run) to the pool; after a refusal the
+        // rest of the runs go to the pool without a try
+        std::vector<std::pair<int64_t, int64_t>> miss;
+        bool refused = false;
+        for (auto& r : runs)
+        {
+            NowaitResult res = refused ? NOWAIT_MISS : read_run_nowait(&ctx, r.first, r.first + r.second);
+            if (res == NOWAIT_REFUSED)
+            {
+                refused = true;
+                nowait_refuse_fd(ctx.fd);
+            }
+            if (res != NOWAIT_HIT)
+                miss.emplace_back(r.first, r.first + r.second);
+        }
+        if (miss.size() == 1)
+            GatherPool::read_span(&ctx, miss[0].first, miss[0].second);
+        else if (!miss.empty())
+            gather_pool()->run(&ctx, miss);
+        TORCH_CHECK(!ctx.failed.load(), "ngram_gather_cpu: short read");
+        return;
+    }
+#endif
 
     // One span task per run keeps every cold read in flight at once; past ~64 runs, group
     // whole runs into span tasks so the queue overhead stays negligible (a worker issues its

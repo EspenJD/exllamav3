@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import json
 import math
+import weakref
 import torch
 from safetensors.torch import load_file as safe_load_file
 from ..modules.linear import Linear
@@ -80,6 +81,7 @@ class LoRA:
     ):
         self.target_modules = {}
         self.name = os.path.basename(os.path.dirname(config_path))
+        self._model = weakref.ref(model)
 
         # Read adapter config
         with open(config_path, encoding="utf8") as f:
@@ -178,6 +180,7 @@ class LoRA:
             self.target_modules[module_key] = target
             loaded += 1
 
+        self._drop_graphs()
         print(
             f" -- LoRA '{self.name}': loaded {loaded} tensors "
             f"(r={self.lora_r}, alpha={self.lora_alpha:.0f}, "
@@ -219,3 +222,12 @@ class LoRA:
             target.lora_b_tensors.pop(self, None)
 
         self.target_modules = {}
+        self._drop_graphs()
+
+    def _drop_graphs(self):
+        """A model that replays captured CUDA graphs for decode (drop_graphs(), e.g. Hy4-flash) runs
+        the Linear ops a graph saw at capture, with or without this adapter: make it capture again"""
+        model = self._model()
+        drop = getattr(model, "drop_graphs", None) if model is not None else None
+        if drop is not None:
+            drop()

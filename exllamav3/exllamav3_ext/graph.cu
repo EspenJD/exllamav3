@@ -203,6 +203,13 @@ void Graph::launch(std::vector<PPTR> params, cudaStream_t stream)
     if (need_cublas)
     {
         (void) exl3_cublas_handle(stream);
+        // Captured cuBLAS nodes keep the workspace of the capture stream, which is the device's. A stream
+        // with its own workspace (a side stream, set_stream_ws) runs GEMMs beside the main stream, so a
+        // replay there would share the device workspace with it
+        int device;
+        AT_CUDA_CHECK(cudaGetDevice(&device));
+        TORCH_CHECK(DevCtx::instance().get_ws(device, stream) == DevCtx::instance().get_ws(device),
+            "Graph: captured cuBLAS nodes use the device workspace; replay on a stream with its own workspace is not supported");
     }
 
     int p = 0;

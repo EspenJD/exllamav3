@@ -107,6 +107,7 @@ parser.add_argument("-hreg", "--hessians_reg", type = float, default = None, hel
 parser.add_argument("-pm", "--parallel_mode", action = "store_true", help = "Deprecated (no-op): parallel mode is now the default; layers with fewer tensors than devices fall back to tile splitting")
 parser.add_argument("--no_swap", action = "store_true", help = "Keep weights, Hessians and factors on the device between uses instead of swapping them to system memory (unified-memory systems, where a swap is a second copy in the same pool). Default on integrated GPUs")
 parser.add_argument("--max_module", type = int, help = "End quantization after this many modules, includes embedding and norm layers (for debug purposes)", default = None)
+parser.add_argument("--compile_partial", action = "store_true", help = "With --max_module: compile the modules converted so far into --out_dir (a partial model, for pilots and tests) instead of only stopping")
 
 group = parser.add_mutually_exclusive_group()
 group.add_argument("--out_scales", type = str, default = "auto", choices = ["auto", "always", "never", "yaqa"], help = "Output channel scales: always, never, auto (default): always, except for gate and up projections of gated MLPs whose calibration statistics predict a lower error without, or yaqa: per-channel scales that account for how much each output channel matters, from the diagonal of the output-side Hessians in --hessians (tensors without one are treated as in auto)")
@@ -363,6 +364,7 @@ def prepare(args) -> (dict, dict, bool, str):
     if in_args["hessians_one_sided"] and not in_args["hessians"]:
         return None, None, False, "--hessians_one_sided needs --hessians"
     in_args["max_module"] = args.max_module
+    in_args["compile_partial"] = args.compile_partial
 
     if args.resume:
         job_state = load_dict("ckpt/job.json", in_args)
@@ -1454,6 +1456,10 @@ def main(args, job_state):
     from .ngram import prepare_ngram_table_for_conversion
     prepare_ngram_table_for_conversion(args, config, model)
 
+    # Architecture-specific step before the module loop (e.g. tables that go into the output
+    # file to file, outside the module loop)
+    model.prepare_conversion(args)
+
     # Check caps
     can_resume_quant = model.caps.get("can_resume_quant", use_reference_state)
     if not can_resume_quant:
@@ -1524,6 +1530,9 @@ def main(args, job_state):
             continue
 
         if args["max_module"] is not None and idx > args["max_module"]:
+            if args.get("compile_partial"):
+                print(" !! --max_module reached, compiling the converted modules (partial model)")
+                compile_model(args, model, config, tokenizer, num_modules = idx)
             print(" !! --max_module reached, stopping job")
             sys.exit()
 

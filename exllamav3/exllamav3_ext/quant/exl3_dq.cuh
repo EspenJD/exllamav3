@@ -1,6 +1,7 @@
 #pragma once
 
 #include "codebook.cuh"
+#include "../ptx.cuh"
 
 __device__ __forceinline__ uint32_t fshift(const uint32_t b, const uint32_t a, int shift)
 {
@@ -284,6 +285,51 @@ __device__ __forceinline__ void dq8_half(const uint32_t* ptr, int t_offset, Frag
     frag1[1] = d6d7;
 }
 
+
+#if !defined(USE_ROCM)
+// Fast 3-word funnel-shift dequant from staged shared memory for K=5, 6, 7 (0-ULP bit-exact to dq4/dq2x2).
+// Replaces 4-8 LDS + 8x 64-bit fshift with 3 LDS + 3x 32-bit __funnelshift_l + immediate BFE16_IMM.
+template <int bits, int cb>
+__device__ __forceinline__ void dq8_stage_567(const uint32_t* __restrict__ ptr, int idx, FragB& f0, FragB& f1)
+{
+    constexpr int TWORDS = 8 * bits;
+    const int b0 = (idx + 257) * bits - 16;
+    const int lead = b0 & 31;
+    const int base = (b0 >> 5) % TWORDS;
+    const uint32_t u0 = ptr[base];
+    const uint32_t u1 = ptr[(base + 1) < TWORDS ? (base + 1) : (base + 1 - TWORDS)];
+    const uint32_t u2 = ptr[(base + 2) < TWORDS ? (base + 2) : (base + 2 - TWORDS)];
+    const uint32_t hi = __funnelshift_l(u1, u0, lead);
+    const uint32_t lo = __funnelshift_l(u2, u1, lead);
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    if constexpr (bits == 5)
+    {
+        const uint32_t s = __funnelshift_l(lo, hi, 20);
+        w0 = hi >> 16; BFE16_IMM(w1, hi, 11); BFE16_IMM(w2, hi, 6); BFE16_IMM(w3, hi, 1);
+        w4 = s  >> 16; BFE16_IMM(w5, s,  11); BFE16_IMM(w6, s,  6); BFE16_IMM(w7, s,  1);
+    }
+    else if constexpr (bits == 6)
+    {
+        const uint32_t s1 = __funnelshift_l(lo, hi, 18);
+        w0 = hi >> 16; BFE16_IMM(w1, hi, 10); BFE16_IMM(w2, hi, 4);
+        w3 = s1 >> 16; BFE16_IMM(w4, s1, 10); BFE16_IMM(w5, s1, 4);
+        BFE16_IMM(w6, lo, 12); BFE16_IMM(w7, lo, 6);
+    }
+    else // bits == 7
+    {
+        const uint32_t s1 = __funnelshift_l(lo, hi, 21);
+        const uint32_t s2 = __funnelshift_l(u2 << lead, lo, 17);
+        w0 = hi >> 16; BFE16_IMM(w1, hi, 9); BFE16_IMM(w2, hi, 2);
+        w3 = s1 >> 16; BFE16_IMM(w4, s1, 9); BFE16_IMM(w5, s1, 2);
+        BFE16_IMM(w6, lo, 6); w7 = s2 >> 16;
+    }
+    f0[0] = decode_3inst_2<cb>(w0, w1);
+    f0[1] = decode_3inst_2<cb>(w2, w3);
+    f1[0] = decode_3inst_2<cb>(w4, w5);
+    f1[1] = decode_3inst_2<cb>(w6, w7);
+}
+#endif
+
 template <int bits, int cb, bool half_k = false>
 __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB& frag0, FragB& frag1)
 {
@@ -307,20 +353,22 @@ __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB&
     {
         dq8_aligned_4bits<cb>(ptr, idx, frag0, frag1);
     }
-    else if constexpr (bits == 5)
+    else if constexpr (bits == 5 || bits == 6 || bits == 7)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
-    }
-    else if constexpr (bits == 6)
-    {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
-    }
-    else if constexpr (bits == 7)
-    {
-        dq2x2<bits, cb>(ptr, idx, frag0);
-        dq2x2<bits, cb>(ptr, idx + 4, frag1);
+#if !defined(USE_ROCM)
+        dq8_stage_567<bits, cb>(ptr, idx, frag0, frag1);
+#else
+        if constexpr (bits == 7)
+        {
+            dq2x2<bits, cb>(ptr, idx, frag0);
+            dq2x2<bits, cb>(ptr, idx + 4, frag1);
+        }
+        else
+        {
+            dq4<bits, cb>(ptr, idx, frag0);
+            dq4<bits, cb>(ptr, idx + 4, frag1);
+        }
+#endif
     }
     else if constexpr (bits == 8)
     {

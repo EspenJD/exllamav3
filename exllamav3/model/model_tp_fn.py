@@ -6,8 +6,13 @@ import sys
 import time
 from .model_tp_shared import SMProducer, SMConsumer
 from ..ext import exllamav3_ext as ext
-from functools import lru_cache
+from functools import lru_cache, wraps
+import threading
 from .model_tp_backend import TPBackendNCCL, TPBackendNative, TPBackendNull
+from .model_tp_plan import (
+    TP_TENSOR_PARAMS, TP_OBJECT_PARAMS, import_object, shard_table_hash, pattern_value,
+    shard_devices, shard_for, reorder_rank_chunks, output_rank,
+)
 from ..tokenizer.mm_embedding import recv_embeddings
 from ..util import log_tp, set_t0
 
@@ -20,7 +25,41 @@ from ..util.pinned_arena import PinnedArena
 from ..constants import PAGE_SIZE
 
 
+def _install_triton_signal_guard():
+    """Triton/LLVM calls llvm::sys::RegisterHandlers() on first compile, replacing the OS SIGTERM sigaction
+    in C++ (which kills multi-threaded uvicorn/NCCL processes on SIGTERM and clobbers worker SIG_IGN).
+    Re-applying Python's registered SIGINT/SIGTERM handlers after compile restores CPython/SIG_IGN."""
+    try:
+        import triton
+        import triton.compiler
+        import triton.compiler.compiler as tc
+    except Exception:
+        return
+    orig = getattr(tc, "compile", None)
+    if orig is None or getattr(orig, "_exl3_sig_guard", False):
+        return
+
+    @wraps(orig)
+    def wrapped(*args, **kwargs):
+        try:
+            return orig(*args, **kwargs)
+        finally:
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    h = signal.getsignal(sig)
+                    if h not in (None, signal.SIG_DFL):
+                        signal.signal(sig, h)
+
+    wrapped._exl3_sig_guard = True
+    tc.compile = wrapped
+    if getattr(triton.compiler, "compile", None) is orig:
+        triton.compiler.compile = wrapped
+    if getattr(triton, "compile", None) is orig:
+        triton.compile = wrapped
+
+
 def init_pg(device: int, active_devices: list[int], output_device: int, backend_args: dict, master: bool = False):
+    _install_triton_signal_guard()
     rank = active_devices.index(device) if device >= 0 else -1
     output_rank = active_devices.index(output_device)
     world_size = len(active_devices)
@@ -36,6 +75,9 @@ def init_pg(device: int, active_devices: list[int], output_device: int, backend_
         "output_rank": output_rank,
         "active_devices": active_devices,
         "output_device": output_device,
+        # TR2: the allocator's shard -> device table and its hash (mp_set_plan)
+        "shard_table": None,
+        "shard_hash": None,
     }
 
     torch.cuda.set_device(device)
@@ -76,13 +118,14 @@ def mp_model_worker(
     producer: dict,
     dbg_t0_: float
 ):
-    # Terminal Ctrl-C is delivered to the whole foreground process group; shutdown is
-    # orchestrated by the parent ("quit" command) or the kernel (PDEATHSIG), never by SIGINT
+    # Terminal Ctrl-C and container SIGTERM are delivered to the whole process group; shutdown is
+    # orchestrated by the parent ("quit" command) or the kernel (PDEATHSIG), never by SIGINT/SIGTERM
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     set_t0("TP", dbg_t0_)
     log_tp(device, f"Child process launched")
-    if install_parent_death_signal():
+    if install_parent_death_signal(signal.SIGKILL):
         log_tp(device, f"Installed parent death signal")
 
     # EXL3_TP_SPIN_RECV=<ms>: after finishing a command, poll the pipe hot for this many ms before
@@ -127,13 +170,18 @@ def mp_cpu_reduce(local_context: dict):
     backend.run_cpu_reduce_jobs()
 
 
-def mp_set_plan(local_context: dict, plan: dict, active_devices: list):
+def mp_set_plan(local_context: dict, plan: dict, active_devices: list, shard_table: dict | None = None):
     """
     Used by TP loader, send (potentially large) plan dict once to avoid pickling with every message while loading
-    the model
+    the model. With the allocator's shard table (TR2) returns this rank's hash of it; the loader compares the
+    hashes of every rank
     """
     local_context["plan"] = plan
     local_context["active_devices"] = active_devices
+    if shard_table is not None:
+        local_context["shard_table"] = shard_table
+        local_context["shard_hash"] = shard_table_hash(shard_table)
+    return local_context["shard_hash"]
 
 
 def mp_set_consumer(local_context: dict, producer_exp: SMProducer | dict):
@@ -253,6 +301,17 @@ def mp_model_forward(
     if p is not None:
         params["indexed_embeddings"] = recv_embeddings(consumer, p)
 
+    # Architecture params through the arena (tensors, kept on the CPU: the modules move what they use) and
+    # exported objects rebuilt against this rank's state (the Hy4 ring plan binds the rank's ring layers)
+    for tensor_param in TP_TENSOR_PARAMS:
+        p = params.get(tensor_param)
+        if isinstance(p, dict) and "method" in p:
+            params[tensor_param] = consumer.recv(p, cuda = False)
+    for object_param in TP_OBJECT_PARAMS:
+        p = params.get(object_param)
+        if p is not None:
+            params[object_param] = import_object(p, local_context, params)
+
     params["backend"] = backend
 
     x = consumer.recv(shared_input)
@@ -269,6 +328,10 @@ def mp_model_forward(
     stream_hash = _stream_hash_passes > 0 and not warmup and local_context.get("_hash_passes", 0) < _stream_hash_passes
     if stream_hash:
         local_context["_hash_passes"] = local_context.get("_hash_passes", 0) + 1
+    # TR4: the (kind, dtype, bytes) sequence of this pass's collectives (EXL3_TP_COLL_TRACE / STREAM_HASH)
+    trace = getattr(backend, "trace", None)
+    if trace is not None:
+        trace.begin()
 
     for idx, module in enumerate(modules):
         logits_layer = module.caps.get("logits_output")
@@ -285,10 +348,148 @@ def mp_model_forward(
         if prefill and idx == last_kv_module_idx:
             backend.end_cpu_reduce_jobs()
             del params["prefill"]
+            if trace is not None:
+                trace.end()
             return None
 
     backend.end_cpu_reduce_jobs()
+    if trace is not None:
+        trace.end()
     return x
+
+
+def mp_coll_trace(local_context: dict, reset: bool = False):
+    """TR4: this rank's collective trace summary (passes with digest, count, fp32 reduces), or None when the
+    trace is off; the nccl backend's native fallbacks by kind"""
+    backend = local_context["backend"]
+    trace = getattr(backend, "trace", None)
+    out = {"device": local_context["device"], "trace": trace.summary() if trace is not None else None,
+           "fallbacks": dict(getattr(backend, "fallbacks", {}) or {})}
+    if reset and trace is not None:
+        trace.passes.clear()
+        trace.fp32_reduces = 0
+    return out
+
+
+def mp_tp_selftest(local_context: dict, keys: list[str] | None = None):
+    """
+    TR3: load-time layout self-test of every collective path the TP model uses, with known patterns. Run on
+    every rank at once (the loader dispatches it to all ranks, output device last, with the CPU reduce helper
+    serving the native all-reduce). Returns {device, shard_hash, checks: {name: ok}, errors: [...]}.
+      all_reduce   fp16: rank r contributes pattern(r) per element; every rank must hold the exact sum
+      broadcast    from EVERY rank as the source in turn (TP2-A attention and routing owners on the non-output
+                   rank broadcast from there): the source's pattern reaches every rank, bit-exact, as uint8
+                   (192 B: the native LL path), as an FP32 attention-width payload (2 x 3,072: 24 KB, the
+                   native bulk path) and as the MoE routing broadcast's payloads at 48 rows x top-16: int64
+                   expert ids (6 KB, pattern + 2^40 so the high bytes count) and FP16 weights (1.5 KB). Checks
+                   broadcast_<u8|f32|i64|f16>:src<d>, and broadcast = all
+      gather_small each rank's pattern lands at its ascending-device-id slot on the output device
+      all_gather   each rank fills its chunk with its shard's pattern; after the reorder to shard order
+                   (shard table, TR2) chunk i holds shard i's pattern, on every rank. keys: shard-table
+                   keys to test (every key with more than one shard by default); a rank without a shard
+                   contributes the pattern of shard -1, which no shard position may receive
+    """
+    backend = local_context["backend"]
+    device = local_context["device"]
+    active = local_context["active_devices"]
+    out_dev = local_context["output_device"]
+    table = local_context.get("shard_table") or {}
+    dev = torch.device("cuda", device)
+    checks, errors = {}, []
+
+    def check(name, ok, what):
+        checks[name] = bool(ok)
+        if not ok:
+            errors.append(f"device {device}: {name}: {what}")
+
+    # The self-test's own collectives must not show up as fallbacks of the model's passes: restored on the way out,
+    # also when a collective raises
+    saved_fb = dict(backend.fallbacks) if hasattr(backend, "fallbacks") else None
+    # S1: the CPU reduce helper's jobs end on the way out too, so a raising collective cannot leave it serving
+    try:
+        _selftest_collectives(backend, device, active, out_dev, table, dev, keys, check)
+        torch.cuda.synchronize(dev)
+    finally:
+        if saved_fb is not None:
+            backend.fallbacks = saved_fb
+        backend.end_cpu_reduce_jobs()
+    return {"device": device, "rank": active.index(device), "output_rank": output_rank(active, out_dev),
+            "shard_hash": local_context.get("shard_hash"), "checks": checks, "errors": errors}
+
+
+# (name, shape, dtype, offset added to the pattern): mp_tp_selftest's broadcast payloads
+_BCAST_PAYLOADS = (
+    ("u8", (2, 96), torch.uint8, 0),
+    ("f32", (2, 3072), torch.float, 0),
+    ("i64", (48, 16), torch.long, 1 << 40),
+    ("f16", (48, 16), torch.half, 0),
+)
+
+
+def _selftest_collectives(backend, device: int, active: list[int], out_dev: int, table: dict, dev, keys, check):
+    """mp_tp_selftest's collectives, in the same order on every rank"""
+    n = 96
+    # all_reduce (fp16, exact for small integers)
+    t = torch.full((2, n), float(pattern_value("all_reduce", device)), dtype = torch.half, device = dev)
+    backend.all_reduce(t)
+    want = float(sum(pattern_value("all_reduce", d) for d in active))
+    check("all_reduce", bool((t.float() == want).all()), f"sum {t.flatten()[0].item()} != {want}")
+    # broadcast from every rank as the source, in active_devices order (the same on every rank), two payloads
+    bcast = []
+    for src_dev in active:
+        want = pattern_value("broadcast", src_dev)
+        for name, shape, dtype, add in _BCAST_PAYLOADS:
+            t = torch.full(shape, pattern_value("broadcast", device) + add, dtype = dtype, device = dev)
+            backend.broadcast(t, src_dev)
+            ok = bool((t == want + add).all())
+            bcast.append(ok)
+            check(f"broadcast_{name}:src{src_dev}", ok,
+                  f"{int((t != want + add).sum())} of {t.numel()} elements != device {src_dev}'s {want + add} "
+                  f"(got {t.flatten()[0].item()})")
+    check("broadcast", all(bcast), "a source's pattern did not reach every rank (see broadcast_*:src*)")
+    # gather_small to the output device (ascending device-id slots)
+    gd = sorted(active)
+    src = torch.full((1, n), pattern_value("gather_small", device), dtype = torch.uint8, device = dev)
+    dst = torch.empty((1, n * len(gd)), dtype = torch.uint8, device = dev) if device == out_dev else None
+    if not getattr(backend, "strict", False):
+        backend.gather_small(src, dst, gd, out_dev, [n] * len(gd))
+        if device == out_dev:
+            got = [int(c[0, 0]) for c in dst.view(1, len(gd), n).unbind(1)]
+            want = [pattern_value("gather_small", d) for d in gd]
+            check("gather_small", got == want, f"slots {got} != {want} (ascending device ids {gd})")
+    # all_gather per split key, reordered to shard order
+    if keys is None:
+        # one key per distinct layout (shard -> device order and widths): every split key shares one of them
+        layouts = {}
+        for k, e in table.items():
+            if len(e["shards"]) > 1:
+                sig = tuple((sh["device"], sh["end"] - sh["begin"]) for sh in e["shards"])
+                layouts.setdefault(sig, k)
+        keys = list(layouts.values())
+    if hasattr(backend, "all_gather"):
+        for key in keys or ["__ranks__"]:
+            if key == "__ranks__":
+                devs = list(active)
+                mine = devs.index(device)
+                order = devs
+            else:
+                s = shard_for(table, key, device)
+                mine = s["shard"] if s is not None else -1
+                order = shard_devices(table, key)
+            src = torch.full((4, n), pattern_value("all_gather", device, mine), dtype = torch.uint8, device = dev)
+            dst = torch.empty((4 * len(active), n), dtype = torch.uint8, device = dev)
+            backend.all_gather(src, dst)
+            chunks = list(dst.view(len(active), 4, n).unbind(0))
+            got_rank = [int(c[0, 0]) for c in chunks]
+            want_rank = [pattern_value("all_gather", d, (devs.index(d) if key == "__ranks__" else
+                         (shard_for(table, key, d) or {"shard": -1})["shard"])) for d in active]
+            check(f"all_gather_rank_order:{key}", got_rank == want_rank,
+                  f"rank chunks {got_rank} != {want_rank} (active_devices {active})")
+            if key != "__ranks__":
+                shard_chunks = reorder_rank_chunks(chunks, table, key, active)
+                got = [int(c[0, 0]) for c in shard_chunks]
+                want = [pattern_value("all_gather", d, i) for i, d in enumerate(order)]
+                check(f"all_gather_shard_order:{key}", got == want, f"shard chunks {got} != {want} (shards on {order})")
 
 
 def mp_model_forward_embedding(

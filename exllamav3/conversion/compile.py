@@ -16,7 +16,9 @@ def dsize(d):
     for _, v in d.items(): size += tsize(v)
     return size
 
-def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model = None):
+def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model = None, num_modules = None):
+    # num_modules: compile the first num_modules modules of the main model only (a partial model
+    # from a job stopped by --max_module --compile_partial)
 
     in_dir = args["in_dir"]
     out_dir = args["out_dir"]
@@ -41,7 +43,7 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
     out_map = []
     out_map.append([])
     current_shard_size = 0
-    modules = model.modules
+    modules = model.modules if num_modules is None else model.modules[:num_modules]
     if mtp_model:
         modules = modules + mtp_model.modules
     if vision_model:
