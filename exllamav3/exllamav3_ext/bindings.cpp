@@ -35,6 +35,8 @@
 #include "quant/util.cuh"
 #include "quant/exl3_devctx.cuh"
 #include "quant/exl3_moe.cuh"
+#include "quant/exl3_moe_heavy.cuh"
+#include "hy4_flash_mla.cuh"
 #include "quant/exl3_moe_coop.cuh"
 
 #include "generator/strings.h"
@@ -375,13 +377,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("act_limit"), py::arg("num_active"),
           py::arg("output_scratch") = c10::nullopt, py::arg("fused_base") = c10::nullopt,
           py::arg("count_lo") = 1, py::arg("count_hi") = 0, py::arg("m_tile") = 16,
-          py::arg("locks_buf") = c10::nullopt);
+          py::arg("locks_buf") = c10::nullopt, py::arg("expert_order") = c10::nullopt,
+          py::arg("reserve_sms") = 0);
+    m.def("exl3_moe_heavy", &exl3_moe_heavy, "exl3_moe_heavy",
+          py::arg("hidden_state"), py::arg("output_state"), py::arg("expert_count"),
+          py::arg("expert_order"), py::arg("expert_start"),
+          py::arg("token_sorted"), py::arg("weight_sorted"),
+          py::arg("temp_state_g"), py::arg("temp_state_u"),
+          py::arg("temp_intermediate_g"), py::arg("temp_intermediate_u"),
+          py::arg("temp_w"),
+          py::arg("act_function"), py::arg("K_gate"), py::arg("K_up"), py::arg("K_down"),
+          py::arg("gate_ptrs_trellis"), py::arg("gate_ptrs_suh"), py::arg("gate_ptrs_svh"),
+          py::arg("up_ptrs_trellis"), py::arg("up_ptrs_suh"), py::arg("up_ptrs_svh"),
+          py::arg("down_ptrs_trellis"), py::arg("down_ptrs_suh"), py::arg("down_ptrs_svh"),
+          py::arg("gate_mcg"), py::arg("gate_mul1"), py::arg("up_mcg"), py::arg("up_mul1"),
+          py::arg("down_mcg"), py::arg("down_mul1"),
+          py::arg("act_limit"), py::arg("num_active"),
+          py::arg("output_scratch") = c10::nullopt, py::arg("fused_base") = c10::nullopt,
+          py::arg("count_lo") = 1, py::arg("count_hi") = 0,
+          py::arg("locks_buf") = c10::nullopt, py::arg("reserve_sms") = 0);
     m.def("exl3_moe_gather", &exl3_moe_gather, "exl3_moe_gather");
     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
 
     m.def("bighead_attn", &bighead_attn, "bighead_attn");
     m.def("bighead_attn_paged", &bighead_attn_paged, "bighead_attn_paged");
     m.def("bighead_attn_workspace_size", &bighead_attn_workspace_size, "bighead_attn_workspace_size");
+    m.def("hy4_paged_dsa_mla_prefill", &hy4_paged_dsa_mla_prefill, "hy4_paged_dsa_mla_prefill");
+    m.def("hy4_sliding_mla_prefill", &hy4_sliding_mla_prefill, "hy4_sliding_mla_prefill");
 
     #include "libtorch/linear_bc.h"
     #include "libtorch/gated_delta_net_bc.h"

@@ -175,17 +175,25 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
     // draws the next unclaimed ticket, so load balances greedily without assuming uniform cost per expert
     int ticket = group_idx;
 
-    // Loop over experts
+    // Loop over experts (optional descending-count expert_order eliminates straggler wave tail)
     int start = 0;
     int end = 0;
-    int expert_idx = 0;
     int expert_idx_assign = 0;
-    for (; expert_idx < num_experts; ++expert_idx)
+    for (int oi = 0; oi < num_experts; ++oi)
     {
-        // Token span for current expert
-        start = end;
-        end += expert_count[expert_idx];
-        int token_count = end - start;
+        int expert_idx = expert_order ? (int) expert_order[oi] : oi;
+        int token_count;
+        if (expert_order)
+        {
+            start = (int) fused_base[expert_idx];
+            token_count = (int) expert_count[expert_idx];
+        }
+        else
+        {
+            start = end;
+            end += (int) expert_count[expert_idx];
+            token_count = end - start;
+        }
 
         // Skip if no tokens or too many tokens for fused kernel (batch is handled by reconstruct path outside kernel)
         if (token_count == 0) continue;

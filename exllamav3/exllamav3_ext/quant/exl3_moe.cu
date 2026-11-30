@@ -317,7 +317,9 @@ void exl3_moe
     const int count_lo,
     const int count_hi,
     const int m_tile,
-    const c10::optional<at::Tensor>& locks_buf
+    const c10::optional<at::Tensor>& locks_buf,
+    const c10::optional<at::Tensor>& expert_order,
+    const int reserve_sms
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
@@ -325,15 +327,29 @@ void exl3_moe
 
     void* _output_scratch = nullptr;
     void* _fused_base = nullptr;
+    void* _expert_order = nullptr;
     if (output_scratch.has_value())
     {
         TORCH_CHECK(fused_base.has_value(), "exl3_moe: output_scratch needs fused_base");
         TORCH_CHECK_DTYPE(output_scratch.value(), kFloat);
-        TORCH_CHECK_DTYPE(fused_base.value(), kLong);
         TORCH_CHECK(output_scratch.value().is_contiguous() && output_scratch.value().dim() == 2 &&
                     output_scratch.value().size(1) == hidden_state.size(1), "exl3_moe: output_scratch must be [slots, hidden]");
         _output_scratch = output_scratch.value().data_ptr();
+    }
+    if (fused_base.has_value())
+    {
+        TORCH_CHECK_DTYPE(fused_base.value(), kLong);
+        TORCH_CHECK(fused_base.value().is_contiguous() && fused_base.value().dim() == 1,
+                    "exl3_moe: fused_base must be contiguous 1D int64");
         _fused_base = fused_base.value().data_ptr();
+    }
+    if (expert_order.has_value())
+    {
+        TORCH_CHECK(fused_base.has_value(), "exl3_moe: expert_order needs fused_base (expert_start)");
+        TORCH_CHECK_DTYPE(expert_order.value(), kLong);
+        TORCH_CHECK(expert_order.value().is_contiguous() && expert_order.value().dim() == 1,
+                    "exl3_moe: expert_order must be contiguous 1D int64");
+        _expert_order = expert_order.value().data_ptr();
     }
 
     // Validate args
@@ -514,13 +530,14 @@ void exl3_moe
     const int launch_smem = pipe ? moe_pipe_smem(N_off ? 256 : 128) : smem_max;
 #else
     const int gw = cuda_moe_group_width();
-    TORCH_CHECK(concurrency * gw <= num_sms, "Concurrency too high for device num_sms");
+    const int avail_sms = MAX(1, num_sms - MAX(0, reserve_sms));
     int num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
+    num_groups = MIN(num_groups, MAX(1, avail_sms / gw));
     int group_size = gw;
     if (num_active > 0)
     {
         num_groups = MIN(num_groups, num_active);
-        group_size = MIN(num_sms / num_groups, MOE_MAX_SMS_PER_EXPERT);
+        group_size = MIN(avail_sms / num_groups, MOE_MAX_SMS_PER_EXPERT);
     }
     const int launch_smem = smem_max;
 #endif
@@ -589,7 +606,8 @@ void exl3_moe
         &_output_scratch,
         &_fused_base,
         (void*) &count_lo,
-        (void*) &count_hi
+        (void*) &count_hi,
+        &_expert_order
     };
 
     cudaLaunchKernel

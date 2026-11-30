@@ -49,7 +49,9 @@ void exl3_moe
     const int count_lo,
     const int count_hi,
     const int m_tile,
-    const c10::optional<at::Tensor>& locks_buf = c10::nullopt
+    const c10::optional<at::Tensor>& locks_buf = c10::nullopt,
+    const c10::optional<at::Tensor>& expert_order = c10::nullopt,
+    const int reserve_sms = 0
 );
 
 void exl3_moe_gather
