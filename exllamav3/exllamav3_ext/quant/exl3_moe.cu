@@ -144,10 +144,22 @@ int exl3_moe_max_concurrency(int device)
 
 #else
 
+static int cuda_moe_group_width()
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        const char* e = getenv("EXL3_MOE_GROUP");
+        v = e ? atoi(e) : MOE_SMS_PER_EXPERT;
+        if (v < 1) v = MOE_SMS_PER_EXPERT;
+    }
+    return v;
+}
+
 int exl3_moe_max_concurrency(int device)
 {
     int num_sms = DevCtx::instance().get_num_sms(device);
-    return num_sms / MOE_SMS_PER_EXPERT;
+    return MIN(num_sms / cuda_moe_group_width(), MOE_MAX_GROUPS);
 }
 
 // 32-row tile instances, [K], N = 128 shape, mul1 codebook only
@@ -501,9 +513,10 @@ void exl3_moe
     }
     const int launch_smem = pipe ? moe_pipe_smem(N_off ? 256 : 128) : smem_max;
 #else
-    TORCH_CHECK(concurrency * MOE_SMS_PER_EXPERT <= num_sms, "Concurrency too high for device num_sms");
+    const int gw = cuda_moe_group_width();
+    TORCH_CHECK(concurrency * gw <= num_sms, "Concurrency too high for device num_sms");
     int num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
-    int group_size = MOE_SMS_PER_EXPERT;
+    int group_size = gw;
     if (num_active > 0)
     {
         num_groups = MIN(num_groups, num_active);
