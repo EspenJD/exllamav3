@@ -36,6 +36,7 @@
 #include "quant/exl3_devctx.cuh"
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_heavy.cuh"
+#include "quant/exl3_moe_otf.cuh"
 #include "hy4_flash_mla.cuh"
 #include "quant/exl3_moe_coop.cuh"
 
@@ -396,6 +397,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("output_scratch") = c10::nullopt, py::arg("fused_base") = c10::nullopt,
           py::arg("count_lo") = 1, py::arg("count_hi") = 0,
           py::arg("locks_buf") = c10::nullopt, py::arg("reserve_sms") = 0);
+    m.def("exl3_moe_otf_ws_ints", &exl3_moe_otf_ws_ints, "exl3_moe_otf_ws_ints");
+    m.def("exl3_moe_otf", &exl3_moe_otf, "exl3_moe_otf");
     m.def("exl3_moe_gather", &exl3_moe_gather, "exl3_moe_gather");
     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
 
