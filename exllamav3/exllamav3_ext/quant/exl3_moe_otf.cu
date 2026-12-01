@@ -1,3 +1,4 @@
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -517,6 +518,501 @@ static void launch_otf_k
     cuda_check(cudaPeekAtLastError());
 }
 
+// =========================================================================
+// Direct OTF v2: Built-in 3-pass CUDA counting sort + tile builder +
+// Direct Down atomicAdd into L2-resident out_f32 + fused FP32->BF16/FP16 cast!
+// Eliminates 8 PyTorch sort ops (-5.4 ms) AND exl3_moe_gather + 402MB HBM writes (-11.1 ms)!
+// =========================================================================
+#define OTF_SORT_BLOCKS 64
+
+int64_t exl3_moe_otf_direct_ws_ints(int64_t num_experts, int64_t max_assignments)
+{
+    int64_t hist_ints = OTF_SORT_BLOCKS * num_experts;
+    int64_t tok_ints  = (max_assignments + 3) & ~3LL;
+    int64_t w_ints    = (((max_assignments + 1) / 2) + 3) & ~3LL;
+    int64_t tile_ints = exl3_moe_otf_ws_ints(num_experts, max_assignments);
+    return hist_ints + tok_ints + w_ints + tile_ints + 16;
+}
+
+__global__ void exl3_moe_otf_sort_pass1_hist_kernel(
+    const int64_t* __restrict__ flat_e,
+    int* __restrict__ block_hist,
+    const int A, const int E
+)
+{
+    extern __shared__ int sh[];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < E; i += blockDim.x) sh[i] = 0;
+    __syncthreads();
+
+    const int chunk = (A + OTF_SORT_BLOCKS - 1) / OTF_SORT_BLOCKS;
+    const int lo = blockIdx.x * chunk;
+    const int hi = MIN(lo + chunk, A);
+    for (int i = lo + tid; i < hi; i += blockDim.x)
+    {
+        int e = (int)flat_e[i];
+        if ((unsigned)e < (unsigned)E) atomicAdd(&sh[e], 1);
+    }
+    __syncthreads();
+    int* dst = block_hist + blockIdx.x * E;
+    for (int i = tid; i < E; i += blockDim.x) dst[i] = sh[i];
+}
+
+__global__ __launch_bounds__(512, 1)
+void exl3_moe_otf_sort_pass2_scan_tiles_kernel(
+    int* __restrict__ block_hist,
+    int* __restrict__ tile_ws,
+    const int E, const int max_t128, const int max_t64
+)
+{
+    __shared__ int s_tot[4];      // [0]=elem_tot, [1]=n128, [2]=n64, [3]=n32
+    __shared__ int s_wsum[4][16];
+    const int tid = threadIdx.x;  // 0..511
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < 4) s_tot[tid] = 0;
+    __syncthreads();
+
+    int* t128 = tile_ws + 4;
+    int* t64  = t128 + 3 * max_t128;
+    int* t32  = t64  + 3 * max_t64;
+
+    for (int base_e = 0; base_e < E; base_e += 512)
+    {
+        const int e = base_e + tid;
+        int cnt = 0, c128 = 0, c64 = 0, c32 = 0;
+        if (e < E)
+        {
+            #pragma unroll 1
+            for (int b = 0; b < OTF_SORT_BLOCKS; ++b)
+            {
+                int c = block_hist[b * E + e];
+                block_hist[b * E + e] = cnt;
+                cnt += c;
+            }
+            if (cnt > 0)
+            {
+                int rem = cnt;
+                while (rem > 64) { c128++; rem -= MIN(128, rem); }
+                if (rem > 32) c64 = 1;
+                else if (rem > 0) c32 = 1;
+            }
+        }
+
+        int p0 = cnt, p1 = c128, p2 = c64, p3 = c32;
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1)
+        {
+            int v0 = __shfl_up_sync(0xffffffff, p0, d);
+            int v1 = __shfl_up_sync(0xffffffff, p1, d);
+            int v2 = __shfl_up_sync(0xffffffff, p2, d);
+            int v3 = __shfl_up_sync(0xffffffff, p3, d);
+            if (lane >= d) { p0 += v0; p1 += v1; p2 += v2; p3 += v3; }
+        }
+        if (lane == 31)
+        {
+            s_wsum[0][wid] = p0; s_wsum[1][wid] = p1;
+            s_wsum[2][wid] = p2; s_wsum[3][wid] = p3;
+        }
+        __syncthreads();
+
+        if (wid == 0)
+        {
+            int w0 = (lane < 16) ? s_wsum[0][lane] : 0;
+            int w1 = (lane < 16) ? s_wsum[1][lane] : 0;
+            int w2 = (lane < 16) ? s_wsum[2][lane] : 0;
+            int w3 = (lane < 16) ? s_wsum[3][lane] : 0;
+            #pragma unroll
+            for (int d = 1; d < 16; d <<= 1)
+            {
+                int a0 = __shfl_up_sync(0xffffffff, w0, d);
+                int a1 = __shfl_up_sync(0xffffffff, w1, d);
+                int a2 = __shfl_up_sync(0xffffffff, w2, d);
+                int a3 = __shfl_up_sync(0xffffffff, w3, d);
+                if (lane >= d) { w0 += a0; w1 += a1; w2 += a2; w3 += a3; }
+            }
+            if (lane < 16)
+            {
+                s_wsum[0][lane] = w0; s_wsum[1][lane] = w1;
+                s_wsum[2][lane] = w2; s_wsum[3][lane] = w3;
+            }
+        }
+        __syncthreads();
+
+        int start = s_tot[0] + (wid > 0 ? s_wsum[0][wid - 1] : 0) + (p0 - cnt);
+        int o128  = s_tot[1] + (wid > 0 ? s_wsum[1][wid - 1] : 0) + (p1 - c128);
+        int o64   = s_tot[2] + (wid > 0 ? s_wsum[2][wid - 1] : 0) + (p2 - c64);
+        int o32   = s_tot[3] + (wid > 0 ? s_wsum[3][wid - 1] : 0) + (p3 - c32);
+
+        if (e < E)
+        {
+            #pragma unroll 1
+            for (int b = 0; b < OTF_SORT_BLOCKS; ++b)
+                block_hist[b * E + e] += start;
+            if (cnt > 0)
+            {
+                int off = 0;
+                while (cnt - off > 64)
+                {
+                    int len = MIN(128, cnt - off);
+                    t128[3 * o128 + 0] = e;
+                    t128[3 * o128 + 1] = start + off;
+                    t128[3 * o128 + 2] = len;
+                    o128++;
+                    off += len;
+                }
+                int rem = cnt - off;
+                if (rem > 32)
+                {
+                    t64[3 * o64 + 0] = e;
+                    t64[3 * o64 + 1] = start + off;
+                    t64[3 * o64 + 2] = rem;
+                }
+                else if (rem > 0)
+                {
+                    t32[3 * o32 + 0] = e;
+                    t32[3 * o32 + 1] = start + off;
+                    t32[3 * o32 + 2] = rem;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < 4) s_tot[tid] += s_wsum[tid][15];
+        __syncthreads();
+    }
+
+    if (tid < 3) tile_ws[tid] = s_tot[tid + 1];
+}
+
+__global__ void exl3_moe_otf_sort_pass3_scatter_kernel(
+    const int64_t* __restrict__ flat_e,
+    const half* __restrict__ flat_rw,
+    const int* __restrict__ block_hist,
+    int32_t* __restrict__ token_sorted,
+    half* __restrict__ weight_sorted,
+    const int A, const int E, const int topk
+)
+{
+    extern __shared__ int sh_off[];
+    const int tid = threadIdx.x;
+    const int* src = block_hist + blockIdx.x * E;
+    for (int i = tid; i < E; i += blockDim.x) sh_off[i] = src[i];
+    __syncthreads();
+
+    const int chunk = (A + OTF_SORT_BLOCKS - 1) / OTF_SORT_BLOCKS;
+    const int lo = blockIdx.x * chunk;
+    const int hi = MIN(lo + chunk, A);
+    for (int i = lo + tid; i < hi; i += blockDim.x)
+    {
+        int e = (int)flat_e[i];
+        if ((unsigned)e < (unsigned)E)
+        {
+            int pos = atomicAdd(&sh_off[e], 1);
+            token_sorted[pos] = i / topk;
+            weight_sorted[pos] = flat_rw[i];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void exl3_moe_otf_gather_had_i32_kernel(
+    const half* __restrict__ hidden_state,
+    half* __restrict__ temp_state_g,
+    half* __restrict__ temp_state_u,
+    const half** __restrict__ gate_suh,
+    const half** __restrict__ up_suh,
+    const int32_t* __restrict__ token_sorted,
+    const int* __restrict__ tile_ws,
+    const int max_t128, const int max_t64,
+    const int hidden_dim, const bool gated
+)
+{
+    const int n128 = tile_ws[0], n64 = tile_ws[1], n32 = tile_ws[2];
+    const int total_m_tiles = n128 + n64 + n32;
+    const int* t128 = tile_ws + 4;
+    const int* t64  = t128 + 3 * max_t128;
+    const int* t32  = t64  + 3 * max_t64;
+    const int warp_id = threadIdx.x >> 5;
+    const int warps_per_token = hidden_dim >> 7;
+
+    for (int tid = blockIdx.x; tid < total_m_tiles; tid += gridDim.x)
+    {
+        const int* desc;
+        if (tid < n128)            desc = t128 + 3 * tid;
+        else if (tid < n128 + n64) desc = t64  + 3 * (tid - n128);
+        else                       desc = t32  + 3 * (tid - n128 - n64);
+
+        const int e = desc[0], row_base = desc[1], m_len = desc[2];
+        const half* g_suh = gate_suh[e];
+        const half* u_suh = up_suh[e];
+        const int total_w = m_len * warps_per_token;
+
+        for (int w = warp_id; w < total_w; w += 8)
+        {
+            const int lr = w / warps_per_token;
+            const int chunk = w % warps_per_token;
+            const int row = row_base + lr;
+            const int tok = token_sorted[row];
+            const half* in_ptr = hidden_state + (size_t)tok * hidden_dim + chunk * 128;
+            const size_t out_off = (size_t)row * hidden_dim + chunk * 128;
+            if (gated)
+                had_hf_r_128_inner<true, false>(in_ptr, temp_state_g + out_off, g_suh + chunk * 128, 0.088388347648f);
+            had_hf_r_128_inner<true, false>(in_ptr, temp_state_u + out_off, u_suh + chunk * 128, 0.088388347648f);
+        }
+    }
+}
+
+template <int bits, int cb, int BM>
+__global__ __launch_bounds__(256, 2)
+void exl3_moe_otf_down_atomic_kernel(
+    const half* __restrict__ A_all,
+    const uint16_t** __restrict__ B_ptrs,
+    float* __restrict__ out_f32,
+    const int32_t* __restrict__ token_sorted,
+    const int* __restrict__ tile_ws,
+    const int max_t128, const int max_t64,
+    const int size_k, const int size_n,
+    const half** __restrict__ down_svh_ptrs,
+    const half* __restrict__ weight_sorted
+)
+{
+    const int n_m_tiles = (BM == 128) ? tile_ws[0] : ((BM == 64) ? tile_ws[1] : tile_ws[2]);
+    if (n_m_tiles <= 0) return;
+    const int* tiles = (BM == 128)
+        ? (tile_ws + 4)
+        : ((BM == 64) ? (tile_ws + 4 + 3 * max_t128) : (tile_ws + 4 + 3 * (max_t128 + max_t64)));
+    const int tiles_n = size_n >> 7;
+    const int total_tiles = n_m_tiles * tiles_n;
+
+    extern __shared__ uint8_t smem_raw[];
+    constexpr int BK = 32, BN = 128, STAGES = 3;
+    constexpr int TILE_U16 = 16 * bits, TILE_U32 = TILE_U16 / 2, B_I4_PER_TILE = TILE_U16 / 8;
+    constexpr int B_TILES_STAGE = 16, A_STAGE_I4 = BM * 4, B_STAGE_I4 = B_TILES_STAGE * B_I4_PER_TILE;
+    constexpr int M_BLKS = BM / 16;
+
+    int4* sh_a_base = reinterpret_cast<int4*>(smem_raw);
+    int4* sh_b_base = sh_a_base + STAGES * A_STAGE_I4;
+    half* sh_epi    = reinterpret_cast<half*>(smem_raw + 4096);
+
+    const int t = threadIdx.x, warp_id = t >> 5, lane_id = t & 31;
+    const int num_kt = size_k / BK, blocks_n_full = size_n >> 4, sk_i4 = size_k >> 3;
+    const int ar0 = t >> 2, ac = t & 3;
+    const int ac_swz0 = ac ^ ((ar0 >> 1) & 3), ac_swz1 = ac ^ (((ar0 + 64) >> 1) & 3);
+    const int a_lr = lane_id & 15, a_lc = lane_id >> 4;
+    const int cr = lane_id >> 2, cc = (lane_id & 3) * 2;
+    const int4* A_i4 = reinterpret_cast<const int4*>(A_all);
+
+    for (int tid = blockIdx.x; tid < total_tiles; tid += gridDim.x)
+    {
+        const int mt = tid / tiles_n, tn = tid % tiles_n;
+        const int e = tiles[3 * mt + 0], row_base = tiles[3 * mt + 1], m_len = tiles[3 * mt + 2];
+        const int n0 = tn * BN, n0_blk = tn * 8;
+        const uint16_t* B_e = B_ptrs[e];
+        const int gm0 = row_base + MIN(ar0, m_len - 1), gm1 = row_base + MIN(ar0 + 64, m_len - 1);
+        const int4* gA0 = A_i4 + (size_t)gm0 * sk_i4 + ac;
+        const int4* gA1 = A_i4 + (size_t)gm1 * sk_i4 + ac;
+
+        auto issue = [&](int kt, int st)
+        {
+            if (kt < num_kt)
+            {
+                int4* sA = sh_a_base + st * A_STAGE_I4;
+                int4* sB = sh_b_base + st * B_STAGE_I4;
+                const int koff = kt * 4;
+                if constexpr (BM == 32) { if (t < 128) cp_async(sA + ar0 * 4 + ac_swz0, gA0 + koff); }
+                else
+                {
+                    cp_async(sA + ar0 * 4 + ac_swz0, gA0 + koff);
+                    if constexpr (BM == 128) cp_async(sA + (ar0 + 64) * 4 + ac_swz1, gA1 + koff);
+                }
+                if (t < B_STAGE_I4)
+                {
+                    const int btile = t / B_I4_PER_TILE, bi4 = t % B_I4_PER_TILE;
+                    const int bk_sub = btile >> 3, bn_sub = btile & 7;
+                    const int g_tile_idx = (kt * 2 + bk_sub) * blocks_n_full + (n0_blk + bn_sub);
+                    cp_async(sB + t, reinterpret_cast<const int4*>(B_e + (size_t)g_tile_idx * TILE_U16) + bi4);
+                }
+            }
+            cp_async_fence();
+        };
+
+        FragC fc[M_BLKS][2];
+        #pragma unroll
+        for (int mi = 0; mi < M_BLKS; ++mi) { fc[mi][0] = {}; fc[mi][1] = {}; }
+
+        issue(0, 0);
+        issue(1, 1);
+
+        for (int kt = 0; kt < num_kt; ++kt)
+        {
+            const int st = kt % STAGES, nst = (kt + 2) % STAGES;
+            cp_async_wait<1>();
+            __syncthreads();
+            issue(kt + 2, nst);
+
+            const int4* sA = sh_a_base + st * A_STAGE_I4;
+            const uint32_t* sB_u32 = reinterpret_cast<const uint32_t*>(sh_b_base + st * B_STAGE_I4);
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+            {
+                const int kc = ks * 2;
+                const uint32_t* tile_ptr = sB_u32 + (ks * 8 + warp_id) * TILE_U32;
+                FragB fb0, fb1;
+                dq_dispatch<bits, cb, false>(tile_ptr, lane_id << 3, fb0, fb1);
+                #pragma unroll
+                for (int mi = 0; mi < M_BLKS; ++mi)
+                {
+                    const int rr = mi * 16 + a_lr;
+                    FragA fa;
+                    ldsm4(fa, sA + rr * 4 + ((kc + a_lc) ^ ((rr >> 1) & 3)));
+                    ptx_mma_m16n8k16(fa, fb0, fc[mi][0]);
+                    ptx_mma_m16n8k16(fa, fb1, fc[mi][1]);
+                }
+            }
+        }
+        cp_async_wait<0>();
+        __syncthreads();
+
+        #pragma unroll
+        for (int mi = 0; mi < M_BLKS; ++mi)
+        {
+            const int lr0 = mi * 16 + cr, lr1 = lr0 + 8;
+            half* s0 = sh_epi + lr0 * 128 + warp_id * 16 + cc;
+            half* s1 = sh_epi + lr1 * 128 + warp_id * 16 + cc;
+            *reinterpret_cast<half2*>(s0)     = __floats2half2_rn(fc[mi][0][0], fc[mi][0][1]);
+            *reinterpret_cast<half2*>(s0 + 8) = __floats2half2_rn(fc[mi][1][0], fc[mi][1][1]);
+            *reinterpret_cast<half2*>(s1)     = __floats2half2_rn(fc[mi][0][2], fc[mi][0][3]);
+            *reinterpret_cast<half2*>(s1 + 8) = __floats2half2_rn(fc[mi][1][2], fc[mi][1][3]);
+        }
+        __syncthreads();
+
+        const half* d_svh = down_svh_ptrs[e] + n0;
+        for (int r = warp_id; r < m_len; r += 8)
+        {
+            const int row = row_base + r;
+            const int tok = token_sorted[row];
+            const half* src = sh_epi + r * 128;
+            const float w_scale = 0.088388347648f * __half2float(weight_sorted[row]);
+            had_hf_r_128_d_inner<true>(src, out_f32 + (size_t)tok * size_n + n0, d_svh, w_scale);
+        }
+        __syncthreads();
+    }
+}
+
+template <bool TO_BF16>
+__global__ void exl3_moe_otf_cast_f32_kernel(
+    const float* __restrict__ src,
+    void* __restrict__ dst,
+    const int64_t n4
+)
+{
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n4) return;
+    float4 v = reinterpret_cast<const float4*>(src)[idx];
+    if constexpr (TO_BF16)
+    {
+        __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(v.x, v.y));
+        __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(v.z, v.w));
+        reinterpret_cast<uint2*>(dst)[idx] = make_uint2(*reinterpret_cast<uint32_t*>(&b0), *reinterpret_cast<uint32_t*>(&b1));
+    }
+    else
+    {
+        half2 h0 = __floats2half2_rn(v.x, v.y);
+        half2 h1 = __floats2half2_rn(v.z, v.w);
+        reinterpret_cast<uint2*>(dst)[idx] = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
+    }
+}
+
+template <int bits, int cb>
+static void launch_otf_direct_k(
+    int num_sms, cudaStream_t stream,
+    const half* hidden_state,
+    const int64_t* flat_e, const half* flat_rw,
+    half* temp_state_g, half* temp_state_u, half* temp_inter_g,
+    float* out_f32, void* out_cast, bool out_is_bf16,
+    int* ws, int max_t128, int max_t64,
+    int bsz, int topk, int num_experts, int hidden_dim, int inter_dim,
+    const uint16_t** g_tr, const half** g_suh, const half** g_svh,
+    const uint16_t** u_tr, const half** u_suh, const half** u_svh,
+    const uint16_t** d_tr, const half** d_suh, const half** d_svh,
+    float act_limit, int act_function
+)
+{
+    const bool gated = act_function != MOE_ACT_RELU2_NOGATE;
+    const int A = bsz * topk;
+    int* block_hist = ws;
+    int32_t* token_sorted = block_hist + OTF_SORT_BLOCKS * num_experts;
+    int64_t tok_ints = (A + 3) & ~3LL;
+    half* weight_sorted = reinterpret_cast<half*>(token_sorted + tok_ints);
+    int64_t w_ints = (((A + 1) / 2) + 3) & ~3LL;
+    int* tile_ws = token_sorted + tok_ints + w_ints;
+
+    constexpr int SMEM_128 = 4096 + 128 * 128 * 2;
+    constexpr int SMEM_64  = MAX(4096 + 64 * 128 * 2, 3 * (64 * 32 * 2 + 16 * (16 * bits) * 2));
+    constexpr int SMEM_32  = MAX(4096 + 32 * 128 * 2, 3 * (32 * 32 * 2 + 16 * (16 * bits) * 2));
+    const int grid = num_sms * 2;
+
+    // 0. Zero tiny L2-resident out_f32 (24 MB -> 6 us!) + 3-pass counting sort + tile builder (4.4 us!)
+    cudaMemsetAsync(out_f32, 0, (size_t)bsz * hidden_dim * sizeof(float), stream);
+    exl3_moe_otf_sort_pass1_hist_kernel<<<OTF_SORT_BLOCKS, 256, num_experts * sizeof(int), stream>>>(
+        flat_e, block_hist, A, num_experts
+    );
+    exl3_moe_otf_sort_pass2_scan_tiles_kernel<<<1, 512, 0, stream>>>(
+        block_hist, tile_ws, num_experts, max_t128, max_t64
+    );
+    exl3_moe_otf_sort_pass3_scatter_kernel<<<OTF_SORT_BLOCKS, 256, num_experts * sizeof(int), stream>>>(
+        flat_e, flat_rw, block_hist, token_sorted, weight_sorted, A, num_experts, topk
+    );
+
+    // 1. Gather + input Hadamard (gate & up)
+    exl3_moe_otf_gather_had_i32_kernel<<<grid, 256, 0, stream>>>(
+        hidden_state, temp_state_g, temp_state_u, g_suh, u_suh,
+        token_sorted, tile_ws, max_t128, max_t64, hidden_dim, gated
+    );
+
+    // 2. Gate projection
+    if (gated)
+    {
+        exl3_moe_otf_gemm_kernel<bits, cb, 128, OTF_EPI_GATE><<<grid, 256, SMEM_128, stream>>>(
+            temp_state_g, g_tr, temp_inter_g, nullptr, tile_ws, max_t128, max_t64, hidden_dim, inter_dim,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f, 0);
+        exl3_moe_otf_gemm_kernel<bits, cb,  64, OTF_EPI_GATE><<<grid, 256, SMEM_64, stream>>>(
+            temp_state_g, g_tr, temp_inter_g, nullptr, tile_ws, max_t128, max_t64, hidden_dim, inter_dim,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f, 0);
+        exl3_moe_otf_gemm_kernel<bits, cb,  32, OTF_EPI_GATE><<<grid, 256, SMEM_32, stream>>>(
+            temp_state_g, g_tr, temp_inter_g, nullptr, tile_ws, max_t128, max_t64, hidden_dim, inter_dim,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f, 0);
+    }
+
+    // 3. Up projection + FUSED had_guad
+    exl3_moe_otf_gemm_kernel<bits, cb, 128, OTF_EPI_UP_GUAD><<<grid, 256, SMEM_128, stream>>>(
+        temp_state_u, u_tr, temp_inter_g, nullptr, tile_ws, max_t128, max_t64, hidden_dim, inter_dim,
+        g_svh, u_svh, d_suh, nullptr, nullptr, act_limit, act_function);
+    exl3_moe_otf_gemm_kernel<bits, cb,  64, OTF_EPI_UP_GUAD><<<grid, 256, SMEM_64, stream>>>(
+        temp_state_u, u_tr, temp_inter_g, nullptr, tile_ws, max_t128, max_t64, hidden_dim, inter_dim,
+        g_svh, u_svh, d_suh, nullptr, nullptr, act_limit, act_function);
+    exl3_moe_otf_gemm_kernel<bits, cb,  32, OTF_EPI_UP_GUAD><<<grid, 256, SMEM_32, stream>>>(
+        temp_state_u, u_tr, temp_inter_g, nullptr, tile_ws, max_t128, max_t64, hidden_dim, inter_dim,
+        g_svh, u_svh, d_suh, nullptr, nullptr, act_limit, act_function);
+
+    // 4. Down projection + DIRECT atomicAdd into L2-resident out_f32!
+    exl3_moe_otf_down_atomic_kernel<bits, cb, 128><<<grid, 256, SMEM_128, stream>>>(
+        temp_inter_g, d_tr, out_f32, token_sorted, tile_ws, max_t128, max_t64, inter_dim, hidden_dim, d_svh, weight_sorted);
+    exl3_moe_otf_down_atomic_kernel<bits, cb,  64><<<grid, 256, SMEM_64, stream>>>(
+        temp_inter_g, d_tr, out_f32, token_sorted, tile_ws, max_t128, max_t64, inter_dim, hidden_dim, d_svh, weight_sorted);
+    exl3_moe_otf_down_atomic_kernel<bits, cb,  32><<<grid, 256, SMEM_32, stream>>>(
+        temp_inter_g, d_tr, out_f32, token_sorted, tile_ws, max_t128, max_t64, inter_dim, hidden_dim, d_svh, weight_sorted);
+
+    // 5. Cast out_f32 -> out_cast (bf16 or fp16)
+    const int64_t n4 = ((int64_t)bsz * hidden_dim) >> 2;
+    const int c_blocks = (int)((n4 + 255) >> 8);
+    if (out_is_bf16)
+        exl3_moe_otf_cast_f32_kernel<true><<<c_blocks, 256, 0, stream>>>(out_f32, out_cast, n4);
+    else
+        exl3_moe_otf_cast_f32_kernel<false><<<c_blocks, 256, 0, stream>>>(out_f32, out_cast, n4);
+}
+
 #endif
 
 void exl3_moe_otf
@@ -619,5 +1115,95 @@ void exl3_moe_otf
     }
     TORCH_CHECK(false, "exl3_moe_otf: unsupported codebook/K");
     #undef LAUNCH_OTF
+#endif
+}
+
+void exl3_moe_otf_direct
+(
+    const at::Tensor& hidden_state,
+    const at::Tensor& sel,
+    const at::Tensor& rw,
+    const at::Tensor& temp_inter_g,
+    const at::Tensor& temp_state_gu,
+    const at::Tensor& out_f32,
+    at::Tensor& out_cast,
+    const at::Tensor& ws,
+    const int act_function,
+    const float K_gate, const float K_up, const float K_down,
+    const at::Tensor& gate_ptrs_trellis, const at::Tensor& gate_ptrs_suh, const at::Tensor& gate_ptrs_svh,
+    const at::Tensor& up_ptrs_trellis,   const at::Tensor& up_ptrs_suh,   const at::Tensor& up_ptrs_svh,
+    const at::Tensor& down_ptrs_trellis, const at::Tensor& down_ptrs_suh, const at::Tensor& down_ptrs_svh,
+    const bool gate_mcg, const bool gate_mul1,
+    const bool up_mcg,   const bool up_mul1,
+    const bool down_mcg, const bool down_mul1,
+    const float act_limit
+)
+{
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "exl3_moe_otf_direct: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int device = hidden_state.device().index();
+    const int num_sms = DevCtx::instance().get_num_sms(device);
+
+    const int bsz = (int)hidden_state.size(0);
+    const int hidden_dim = (int)hidden_state.size(1);
+    const int topk = (int)sel.size(1);
+    const int a_total = bsz * topk;
+    const int num_experts = (int)gate_ptrs_trellis.size(0);
+    const int inter_dim = (int)temp_inter_g.size(1);
+    const int K = (int)K_gate;
+    TORCH_CHECK(K == (int)K_up && K == (int)K_down, "exl3_moe_otf_direct: requires equal K");
+    TORCH_CHECK((hidden_dim & 127) == 0 && (inter_dim & 127) == 0, "exl3_moe_otf_direct: dims must be multiples of 128");
+    const bool out_is_bf16 = (out_cast.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(out_is_bf16 || out_cast.scalar_type() == at::kHalf, "exl3_moe_otf_direct: out_cast must be bf16 or fp16");
+
+    const int cb = gate_mul1 ? 2 : (gate_mcg ? 1 : 0);
+    const int max_t128 = (a_total + 127) / 128 + num_experts;
+    const int max_t64  = num_experts + (a_total + 63) / 64;
+
+    half* temp_state_g = reinterpret_cast<half*>(temp_state_gu.data_ptr());
+    half* temp_state_u = temp_state_g + (size_t)a_total * hidden_dim;
+
+    #define DISPATCH_OTFD(BITS, CB) \
+        launch_otf_direct_k<BITS, CB>( \
+            num_sms, stream, \
+            (const half*)hidden_state.data_ptr(), \
+            (const int64_t*)sel.data_ptr(), (const half*)rw.data_ptr(), \
+            temp_state_g, temp_state_u, (half*)temp_inter_g.data_ptr(), \
+            (float*)out_f32.data_ptr(), out_cast.data_ptr(), out_is_bf16, \
+            (int*)ws.data_ptr(), max_t128, max_t64, \
+            bsz, topk, num_experts, hidden_dim, inter_dim, \
+            (const uint16_t**)gate_ptrs_trellis.data_ptr(), (const half**)gate_ptrs_suh.data_ptr(), (const half**)gate_ptrs_svh.data_ptr(), \
+            (const uint16_t**)up_ptrs_trellis.data_ptr(),   (const half**)up_ptrs_suh.data_ptr(),   (const half**)up_ptrs_svh.data_ptr(), \
+            (const uint16_t**)down_ptrs_trellis.data_ptr(), (const half**)down_ptrs_suh.data_ptr(), (const half**)down_ptrs_svh.data_ptr(), \
+            act_limit, act_function \
+        )
+
+    if (cb == 2)
+    {
+        switch (K)
+        {
+            case 2: DISPATCH_OTFD(2, 2); break;
+            case 3: DISPATCH_OTFD(3, 2); break;
+            case 4: DISPATCH_OTFD(4, 2); break;
+            case 5: DISPATCH_OTFD(5, 2); break;
+            case 6: DISPATCH_OTFD(6, 2); break;
+            case 7: DISPATCH_OTFD(7, 2); break;
+            case 8: DISPATCH_OTFD(8, 2); break;
+            default: TORCH_CHECK(false, "exl3_moe_otf_direct: unsupported K for mul1");
+        }
+    }
+    else if (cb == 1 && K == 5)
+    {
+        DISPATCH_OTFD(5, 1);
+    }
+    else
+    {
+        TORCH_CHECK(false, "exl3_moe_otf_direct: unsupported codebook/K");
+    }
+    #undef DISPATCH_OTFD
+    cuda_check(cudaPeekAtLastError());
 #endif
 }

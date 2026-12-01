@@ -399,6 +399,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("locks_buf") = c10::nullopt, py::arg("reserve_sms") = 0);
     m.def("exl3_moe_otf_ws_ints", &exl3_moe_otf_ws_ints, "exl3_moe_otf_ws_ints");
     m.def("exl3_moe_otf", &exl3_moe_otf, "exl3_moe_otf");
+    m.def("exl3_moe_otf_direct_ws_ints", &exl3_moe_otf_direct_ws_ints, "exl3_moe_otf_direct_ws_ints");
+    m.def("exl3_moe_otf_direct", &exl3_moe_otf_direct, "exl3_moe_otf_direct");
     m.def("exl3_moe_gather", &exl3_moe_gather, "exl3_moe_gather");
     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
 
@@ -407,6 +409,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("bighead_attn_workspace_size", &bighead_attn_workspace_size, "bighead_attn_workspace_size");
     m.def("hy4_paged_dsa_mla_prefill", &hy4_paged_dsa_mla_prefill, "hy4_paged_dsa_mla_prefill");
     m.def("hy4_sliding_mla_prefill", &hy4_sliding_mla_prefill, "hy4_sliding_mla_prefill");
+    m.def("hy4_ihc_fused_step", &hy4_ihc_fused_step, "hy4_ihc_fused_step");
+    m.def("hy4_paged_indexer_scores", &hy4_paged_indexer_scores, "hy4_paged_indexer_scores");
 
     #include "libtorch/linear_bc.h"
     #include "libtorch/gated_delta_net_bc.h"

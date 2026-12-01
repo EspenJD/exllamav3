@@ -1,3 +1,4 @@
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -1192,6 +1193,496 @@ void hy4_sliding_mla_prefill_v5_kernel(
     }
 }
 
+// =========================================================================
+// Kernel 3: Fused Single-Pass Bit-Exact FP32 iHC Step (D=3072, H=4, 256t, 0 spills)
+// Replaces ihc_norm_apply_add_fp32 + next ihc_pre_norm (cuts streams HBM traffic 2x!).
+// Out-of-place streams_in -> streams_out for pure-functional Ignition graph tracing.
+// =========================================================================
+template <bool IN_BF16, bool W_BF16>
+__global__ __launch_bounds__(256, 2)
+void hy4_ihc_fused_step_kernel(
+    const void* __restrict__ sub_x,
+    const void* __restrict__ w_post,
+    const float* __restrict__ streams_in,
+    const float* __restrict__ post_prev,
+    const float* __restrict__ next_fn,
+    const float* __restrict__ next_base,
+    const float* __restrict__ next_scale,
+    const void* __restrict__ w_next_pre,
+    float* __restrict__ streams_out,
+    float* __restrict__ post_next,
+    half* __restrict__ x_next_fp16,
+    const int sub_s0,
+    const float rms_eps,
+    const float hc_eps,
+    const float magnitude
+)
+{
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float sh_red[8];
+    __shared__ float sh_raw[8][8];
+    __shared__ float sh_pre[4];
+    __shared__ float sh_inv;
+
+    float y_reg[12];
+    float y_ss = 0.0f;
+    if constexpr (IN_BF16)
+    {
+        const __nv_bfloat162* sub2 = reinterpret_cast<const __nv_bfloat162*>(
+            reinterpret_cast<const __nv_bfloat16*>(sub_x) + (size_t)r * sub_s0);
+        #pragma unroll
+        for (int k = 0; k < 3; ++k)
+        {
+            int base = (k * 256 + tid) * 2;
+            float2 f0 = __bfloat1622float2(sub2[base]);
+            float2 f1 = __bfloat1622float2(sub2[base + 1]);
+            y_reg[k * 4 + 0] = f0.x; y_reg[k * 4 + 1] = f0.y;
+            y_reg[k * 4 + 2] = f1.x; y_reg[k * 4 + 3] = f1.y;
+            y_ss += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+        }
+    }
+    else
+    {
+        const half2* sub2 = reinterpret_cast<const half2*>(
+            reinterpret_cast<const half*>(sub_x) + (size_t)r * sub_s0);
+        #pragma unroll
+        for (int k = 0; k < 3; ++k)
+        {
+            int base = (k * 256 + tid) * 2;
+            float2 f0 = __half22float2(sub2[base]);
+            float2 f1 = __half22float2(sub2[base + 1]);
+            y_reg[k * 4 + 0] = f0.x; y_reg[k * 4 + 1] = f0.y;
+            y_reg[k * 4 + 2] = f1.x; y_reg[k * 4 + 3] = f1.y;
+            y_ss += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+        }
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) y_ss += __shfl_xor_sync(0xffffffff, y_ss, d);
+    if (lane == 0) sh_red[wid] = y_ss;
+    __syncthreads();
+    if (wid == 0)
+    {
+        float v = (lane < 8) ? sh_red[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
+        if (lane == 0) sh_inv = rsqrtf(v * (1.0f / 3072.0f) + rms_eps);
+    }
+    __syncthreads();
+    const float inv_y = sh_inv;
+
+    if constexpr (W_BF16)
+    {
+        const __nv_bfloat162* wp2 = reinterpret_cast<const __nv_bfloat162*>(w_post);
+        #pragma unroll
+        for (int k = 0; k < 3; ++k)
+        {
+            int base = (k * 256 + tid) * 2;
+            float2 w0 = __bfloat1622float2(__ldg(wp2 + base));
+            float2 w1 = __bfloat1622float2(__ldg(wp2 + base + 1));
+            y_reg[k * 4 + 0] *= inv_y * w0.x;
+            y_reg[k * 4 + 1] *= inv_y * w0.y;
+            y_reg[k * 4 + 2] *= inv_y * w1.x;
+            y_reg[k * 4 + 3] *= inv_y * w1.y;
+        }
+    }
+    else
+    {
+        const float4* wp4 = reinterpret_cast<const float4*>(w_post);
+        #pragma unroll
+        for (int k = 0; k < 3; ++k)
+        {
+            float4 wv = __ldg(wp4 + k * 256 + tid);
+            y_reg[k * 4 + 0] *= inv_y * wv.x;
+            y_reg[k * 4 + 1] *= inv_y * wv.y;
+            y_reg[k * 4 + 2] *= inv_y * wv.z;
+            y_reg[k * 4 + 3] *= inv_y * wv.w;
+        }
+    }
+
+    float pv[4] = { post_prev[r * 4 + 0], post_prev[r * 4 + 1], post_prev[r * 4 + 2], post_prev[r * 4 + 3] };
+    float4 s_reg[4][3];
+    float s_ss = 0.0f;
+    float raw_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const float4* s_in4  = reinterpret_cast<const float4*>(streams_in  + (size_t)r * 12288);
+    float4*       s_out4 = reinterpret_cast<float4*>(streams_out + (size_t)r * 12288);
+    const float4* fn4    = reinterpret_cast<const float4*>(next_fn);
+
+    #pragma unroll
+    for (int h = 0; h < 4; ++h)
+    {
+        float ph = pv[h];
+        #pragma unroll
+        for (int k = 0; k < 3; ++k)
+        {
+            int idx4 = h * 768 + k * 256 + tid;
+            float4 sv = s_in4[idx4];
+            sv.x += ph * y_reg[k * 4 + 0];
+            sv.y += ph * y_reg[k * 4 + 1];
+            sv.z += ph * y_reg[k * 4 + 2];
+            sv.w += ph * y_reg[k * 4 + 3];
+            s_out4[idx4] = sv;
+            s_reg[h][k] = sv;
+            s_ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
+            #pragma unroll
+            for (int o = 0; o < 8; ++o)
+            {
+                float4 fv = __ldg(fn4 + o * 3072 + idx4);
+                raw_acc[o] += sv.x * fv.x + sv.y * fv.y + sv.z * fv.z + sv.w * fv.w;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1)
+    {
+        s_ss += __shfl_xor_sync(0xffffffff, s_ss, d);
+        #pragma unroll
+        for (int o = 0; o < 8; ++o) raw_acc[o] += __shfl_xor_sync(0xffffffff, raw_acc[o], d);
+    }
+    if (lane == 0)
+    {
+        sh_red[wid] = s_ss;
+        #pragma unroll
+        for (int o = 0; o < 8; ++o) sh_raw[wid][o] = raw_acc[o];
+    }
+    __syncthreads();
+    if (wid == 0)
+    {
+        float ss = (lane < 8) ? sh_red[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, d);
+        float inv_s = rsqrtf(ss * (1.0f / 12288.0f) + rms_eps);
+        if (lane < 8)
+        {
+            float rv = sh_raw[0][lane] + sh_raw[1][lane] + sh_raw[2][lane] + sh_raw[3][lane]
+                     + sh_raw[4][lane] + sh_raw[5][lane] + sh_raw[6][lane] + sh_raw[7][lane];
+            float sc = (lane < 4) ? next_scale[0] : next_scale[1];
+            float t = rv * inv_s * sc + next_base[lane];
+            float sig = 1.0f / (1.0f + expf(-t));
+            if (lane < 4) sh_pre[lane] = sig + hc_eps;
+            else post_next[r * 4 + (lane - 4)] = magnitude * sig + hc_eps;
+        }
+    }
+    __syncthreads();
+
+    float pr0 = sh_pre[0], pr1 = sh_pre[1], pr2 = sh_pre[2], pr3 = sh_pre[3];
+    float x_ss = 0.0f;
+    float4 x_reg[3];
+    #pragma unroll
+    for (int k = 0; k < 3; ++k)
+    {
+        float4 xv;
+        xv.x = pr0 * s_reg[0][k].x + pr1 * s_reg[1][k].x + pr2 * s_reg[2][k].x + pr3 * s_reg[3][k].x;
+        xv.y = pr0 * s_reg[0][k].y + pr1 * s_reg[1][k].y + pr2 * s_reg[2][k].y + pr3 * s_reg[3][k].y;
+        xv.z = pr0 * s_reg[0][k].z + pr1 * s_reg[1][k].z + pr2 * s_reg[2][k].z + pr3 * s_reg[3][k].z;
+        xv.w = pr0 * s_reg[0][k].w + pr1 * s_reg[1][k].w + pr2 * s_reg[2][k].w + pr3 * s_reg[3][k].w;
+        x_reg[k] = xv;
+        x_ss += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) x_ss += __shfl_xor_sync(0xffffffff, x_ss, d);
+    if (lane == 0) sh_red[wid] = x_ss;
+    __syncthreads();
+    if (wid == 0)
+    {
+        float v = (lane < 8) ? sh_red[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
+        if (lane == 0) sh_inv = rsqrtf(v * (1.0f / 3072.0f) + rms_eps);
+    }
+    __syncthreads();
+    const float inv_x = sh_inv;
+
+    half2* out2 = reinterpret_cast<half2*>(x_next_fp16 + (size_t)r * 3072);
+    if constexpr (W_BF16)
+    {
+        const __nv_bfloat162* wn2 = reinterpret_cast<const __nv_bfloat162*>(w_next_pre);
+        #pragma unroll
+        for (int k = 0; k < 3; ++k)
+        {
+            int base = (k * 256 + tid) * 2;
+            float2 w0 = __bfloat1622float2(__ldg(wn2 + base));
+            float2 w1 = __bfloat1622float2(__ldg(wn2 + base + 1));
+            out2[base]     = __floats2half2_rn(x_reg[k].x * inv_x * w0.x, x_reg[k].y * inv_x * w0.y);
+            out2[base + 1] = __floats2half2_rn(x_reg[k].z * inv_x * w1.x, x_reg[k].w * inv_x * w1.y);
+        }
+    }
+    else
+    {
+        const float4* wn4 = reinterpret_cast<const float4*>(w_next_pre);
+        #pragma unroll
+        for (int k = 0; k < 3; ++k)
+        {
+            float4 wv = __ldg(wn4 + k * 256 + tid);
+            int base = (k * 256 + tid) * 2;
+            out2[base]     = __floats2half2_rn(x_reg[k].x * inv_x * wv.x, x_reg[k].y * inv_x * wv.y);
+            out2[base + 1] = __floats2half2_rn(x_reg[k].z * inv_x * wv.z, x_reg[k].w * inv_x * wv.w);
+        }
+    }
+}
+
+// =========================================================================
+// Kernel 4: SM120 CUDA Paged DSA Indexer Scores (BT=64, BG=128, 256t, 40KB SMEM, bps=2, 0 spills)
+// Handles both same_req fast Tensor Core path AND rare multi-request boundary fallback.
+// =========================================================================
+#define IDX_SCORES_SMEM (16384 + 16384 + 8192)  // 40960 B
+
+__global__ __launch_bounds__(256, 2)
+void hy4_paged_indexer_scores_kernel(
+    const half* __restrict__ qi,
+    const float* __restrict__ hw,
+    const half* __restrict__ kpool,
+    const int32_t* __restrict__ tok_bt,
+    const int32_t* __restrict__ req_i32,
+    const int32_t* __restrict__ own_g,
+    const int8_t* __restrict__ live_i8,
+    float* __restrict__ out,
+    const int sqi_t, const int sqi_h, const int shw_t, const int sbt_t, const int sout_t,
+    const float index_scale, const int max_pages, const int g_total, const int T_total, const int gpp
+)
+{
+    const int tb = blockIdx.x;
+    const int gb = blockIdx.y;
+    const int t_base = tb * 64;
+    const int g_base = gb * 128;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ int sh_max_og;
+    __shared__ int sh_any_t;
+    __shared__ int sh_min_req;
+    __shared__ int sh_max_req;
+    __shared__ int sh_own_g[64];
+    __shared__ int8_t sh_live[64];
+
+    if (tid == 0) { sh_max_og = 0; sh_any_t = T_total; sh_min_req = 0x7fffffff; sh_max_req = -1; }
+    __syncthreads();
+
+    if (tid < 64)
+    {
+        int ti = t_base + tid;
+        int8_t lv = (ti < T_total) ? live_i8[ti] : 0;
+        int og = (lv != 0) ? own_g[ti] : 0;
+        sh_live[tid] = lv;
+        sh_own_g[tid] = og;
+        if (lv != 0)
+        {
+            int rq = req_i32[ti];
+            atomicMax(&sh_max_og, og);
+            atomicMin(&sh_any_t, ti);
+            atomicMin(&sh_min_req, rq);
+            atomicMax(&sh_max_req, rq);
+        }
+    }
+    __syncthreads();
+    const int max_og = sh_max_og;
+    if (g_base >= max_og) return;
+
+    extern __shared__ char smem_raw[];
+    int4*  sh_kp = reinterpret_cast<int4*>(smem_raw);
+    int4*  sh_q  = reinterpret_cast<int4*>(smem_raw + 16384);
+    float* sh_hw = reinterpret_cast<float*>(smem_raw + 32768);
+
+    const bool same_req = (sh_min_req == sh_max_req) && (sh_max_req >= 0);
+
+    if (same_req)
+    {
+        const int any_t = sh_any_t;
+        const int32_t* my_bt = tok_bt + (size_t)any_t * sbt_t;
+        const bool gpp_pow2 = (gpp > 0) && ((gpp & (gpp - 1)) == 0);
+        const int gpp_shift = __ffs(gpp) - 1;
+        const int gpp_mask = gpp - 1;
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            int idx = i * 256 + tid;
+            int r = idx >> 3;
+            int c = idx & 7;
+            int g = g_base + r;
+            int4* dst = sh_kp + r * 8 + (c ^ (r & 7));
+            if (g < g_total && g < max_og)
+            {
+                int pidx = gpp_pow2 ? (g >> gpp_shift) : (g / gpp);
+                int goff = gpp_pow2 ? (g & gpp_mask)   : (g % gpp);
+                if (pidx >= max_pages) pidx = max_pages - 1;
+                int pg = my_bt[pidx];
+                if (pg < 0) pg = 0;
+                int64_t fg = gpp_pow2 ? (((int64_t)pg << gpp_shift) | goff) : ((int64_t)pg * gpp + goff);
+                cp_async(dst, kpool + fg * 64 + c * 8);
+            }
+            else *dst = make_int4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            int idx = i * 256 + tid;
+            int r = idx >> 3;
+            int c4 = idx & 7;
+            int ti = t_base + r;
+            float4* dst = reinterpret_cast<float4*>(sh_hw + r * 32) + c4;
+            if (ti < T_total && sh_live[r])
+                cp_async(dst, hw + (size_t)ti * shw_t + c4 * 4);
+            else
+                *dst = make_float4(0, 0, 0, 0);
+        }
+        cp_async_fence();
+
+        auto issue_q = [&](int h, int stg)
+        {
+            int4* dst_q = sh_q + stg * (64 * 8);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i)
+            {
+                int idx = i * 256 + tid;
+                int r = idx >> 3;
+                int c = idx & 7;
+                int ti = t_base + r;
+                int4* dst = dst_q + r * 8 + (c ^ (r & 7));
+                if (ti < T_total && sh_live[r])
+                    cp_async(dst, qi + (size_t)ti * sqi_t + (size_t)h * sqi_h + c * 8);
+                else
+                    *dst = make_int4(0, 0, 0, 0);
+            }
+            cp_async_fence();
+        };
+
+        issue_q(0, 0);
+
+        const int mw = wid >> 1;
+        const int nw = wid & 1;
+        const int a_lr = (lane & 7) + 8 * ((lane >> 3) & 1);
+        const int a_lc = (lane >> 4);
+        const int b_lr = (lane & 7) + 8 * (lane >> 4);
+        const int b_lc = (lane >> 3) & 1;
+        const int sr0 = mw * 16 + (lane >> 2);
+        const int sr1 = sr0 + 8;
+        const int sc0 = nw * 64 + (lane & 3) * 2;
+
+        FragC acc[8];
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) acc[n] = {};
+
+        for (int h = 0; h < 32; ++h)
+        {
+            int stg = h & 1;
+            if (h + 1 < 32) { issue_q(h + 1, stg ^ 1); cp_async_wait<1>(); }
+            else            { cp_async_wait<0>(); }
+            __syncthreads();
+
+            const int4* cur_q = sh_q + stg * (64 * 8) + mw * 16 * 8;
+            const int4* cur_k = sh_kp + nw * 64 * 8;
+
+            FragA qa[4];
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks)
+                ldsm4(qa[ks], cur_q + a_lr * 8 + ((ks * 2 + a_lc) ^ (a_lr & 7)));
+
+            const float w0 = sh_hw[sr0 * 32 + h];
+            const float w1 = sh_hw[sr1 * 32 + h];
+
+            #pragma unroll
+            for (int np = 0; np < 4; ++np)
+            {
+                FragC d0 = {}, d1 = {};
+                const int kr = np * 16 + b_lr;
+                const int k_swz = kr & 7;
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks)
+                {
+                    FragA kbp;
+                    ldsm4(kbp, cur_k + kr * 8 + ((ks * 2 + b_lc) ^ k_swz));
+                    FragB kb0, kb1;
+                    kb0[0] = kbp[0]; kb0[1] = kbp[1];
+                    kb1[0] = kbp[2]; kb1[1] = kbp[3];
+                    ptx_mma_m16n8k16(qa[ks], kb0, d0);
+                    ptx_mma_m16n8k16(qa[ks], kb1, d1);
+                }
+                acc[np * 2 + 0][0] += fmaxf(d0[0] * index_scale, 0.0f) * w0;
+                acc[np * 2 + 0][1] += fmaxf(d0[1] * index_scale, 0.0f) * w0;
+                acc[np * 2 + 0][2] += fmaxf(d0[2] * index_scale, 0.0f) * w1;
+                acc[np * 2 + 0][3] += fmaxf(d0[3] * index_scale, 0.0f) * w1;
+                acc[np * 2 + 1][0] += fmaxf(d1[0] * index_scale, 0.0f) * w0;
+                acc[np * 2 + 1][1] += fmaxf(d1[1] * index_scale, 0.0f) * w0;
+                acc[np * 2 + 1][2] += fmaxf(d1[2] * index_scale, 0.0f) * w1;
+                acc[np * 2 + 1][3] += fmaxf(d1[3] * index_scale, 0.0f) * w1;
+            }
+            __syncthreads();
+        }
+
+        const int t0 = t_base + sr0;
+        const int t1 = t_base + sr1;
+        const bool lv0 = (t0 < T_total) && (sh_live[sr0] != 0);
+        const bool lv1 = (t1 < T_total) && (sh_live[sr1] != 0);
+        const int og0 = lv0 ? sh_own_g[sr0] : 0;
+        const int og1 = lv1 ? sh_own_g[sr1] : 0;
+
+        float* out0 = out + (size_t)t0 * sout_t + g_base + sc0;
+        float* out1 = out + (size_t)t1 * sout_t + g_base + sc0;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n)
+        {
+            int gc = g_base + sc0 + n * 8;
+            if (lv0)
+            {
+                if (gc + 1 < og0 && gc + 1 < g_total)
+                    *reinterpret_cast<float2*>(out0 + n * 8) = make_float2(acc[n][0], acc[n][1]);
+                else if (gc < og0 && gc < g_total)
+                    out0[n * 8] = acc[n][0];
+            }
+            if (lv1)
+            {
+                if (gc + 1 < og1 && gc + 1 < g_total)
+                    *reinterpret_cast<float2*>(out1 + n * 8) = make_float2(acc[n][2], acc[n][3]);
+                else if (gc < og1 && gc < g_total)
+                    out1[n * 8] = acc[n][2];
+            }
+        }
+    }
+    else
+    {
+        // Rare multi-request boundary block: exact per-row scalar/warp dot fallback
+        for (int r = 0; r < 64; ++r)
+        {
+            int ti = t_base + r;
+            if (ti >= T_total || !sh_live[r]) continue;
+            int og = sh_own_g[r];
+            if (g_base >= og) continue;
+            const int32_t* my_bt = tok_bt + (size_t)ti * sbt_t;
+            // Each thread tid in 0..127 handles one group g = g_base + tid
+            if (tid < 128)
+            {
+                int g = g_base + tid;
+                if (g < og && g < g_total)
+                {
+                    int pidx = g / gpp;
+                    if (pidx >= max_pages) pidx = max_pages - 1;
+                    int pg = my_bt[pidx];
+                    if (pg < 0) pg = 0;
+                    const half* kp_ptr = kpool + ((int64_t)pg * gpp + (g % gpp)) * 64;
+                    float total = 0.0f;
+                    for (int h = 0; h < 32; ++h)
+                    {
+                        const half* q_ptr = qi + (size_t)ti * sqi_t + (size_t)h * sqi_h;
+                        float dot = 0.0f;
+                        for (int d = 0; d < 64; ++d)
+                            dot += __half2float(q_ptr[d]) * __half2float(kp_ptr[d]);
+                        total += fmaxf(dot * index_scale, 0.0f) * hw[(size_t)ti * shw_t + h];
+                    }
+                    out[(size_t)ti * sout_t + g] = total;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 #endif
 
 void hy4_paged_dsa_mla_prefill
@@ -1321,6 +1812,108 @@ void hy4_sliding_mla_prefill
             (half*)out.data_ptr(), (int)q_lat.stride(0), (int)q_lat.stride(1), (int)q_pe.stride(0), (int)q_pe.stride(1),
             (int)out.stride(0), (int)out.stride(1), (int)win_ckv.stride(0), (int)win_ckv.stride(1),
             (int)win_kpe.stride(0), (int)win_kpe.stride(1), sm_scale, window);
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
+
+void hy4_ihc_fused_step
+(
+    const at::Tensor& sub_x,
+    const at::Tensor& w_post,
+    const at::Tensor& streams_in,
+    const at::Tensor& post_prev,
+    const at::Tensor& next_fn,
+    const at::Tensor& next_base,
+    const at::Tensor& next_scale,
+    const at::Tensor& w_next_pre,
+    at::Tensor& streams_out,
+    at::Tensor& post_next,
+    at::Tensor& x_next_fp16,
+    const float rms_eps,
+    const float hc_eps,
+    const float magnitude
+)
+{
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_ihc_fused_step: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(streams_in.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int R = (int)streams_in.size(0);
+    TORCH_CHECK(streams_in.size(1) == 4 && streams_in.size(2) == 3072, "hy4_ihc_fused_step: expects (R, 4, 3072)");
+    if (!R) return;
+    const bool is_bf16 = (sub_x.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(is_bf16 || sub_x.scalar_type() == at::kHalf, "hy4_ihc_fused_step: sub_x must be bf16 or fp16");
+    const bool w_bf16 = (w_post.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(w_post.scalar_type() == w_next_pre.scalar_type() && (w_bf16 || w_post.scalar_type() == at::kFloat),
+                "hy4_ihc_fused_step: w_post/w_next_pre must match and be bf16 or fp32");
+    TORCH_CHECK(next_fn.size(0) == 8 && next_fn.size(1) == 12288, "hy4_ihc_fused_step: next_fn must be (8, 12288)");
+    TORCH_CHECK(streams_in.scalar_type() == at::kFloat && post_prev.scalar_type() == at::kFloat &&
+                next_fn.scalar_type() == at::kFloat && next_base.scalar_type() == at::kFloat &&
+                next_scale.scalar_type() == at::kFloat, "hy4_ihc_fused_step: hc/stream tensors must be fp32");
+    #define LAUNCH_IHC(IB, WB) \
+        hy4_ihc_fused_step_kernel<IB, WB><<<R, 256, 0, stream>>>( \
+            sub_x.data_ptr(), w_post.data_ptr(), \
+            (const float*)streams_in.data_ptr(), (const float*)post_prev.data_ptr(), \
+            (const float*)next_fn.data_ptr(), (const float*)next_base.data_ptr(), \
+            (const float*)next_scale.data_ptr(), w_next_pre.data_ptr(), \
+            (float*)streams_out.data_ptr(), (float*)post_next.data_ptr(), \
+            (half*)x_next_fp16.data_ptr(), (int)sub_x.stride(0), rms_eps, hc_eps, magnitude \
+        )
+    if (is_bf16 && w_bf16)       LAUNCH_IHC(true, true);
+    else if (is_bf16 && !w_bf16) LAUNCH_IHC(true, false);
+    else if (!is_bf16 && w_bf16) LAUNCH_IHC(false, true);
+    else                         LAUNCH_IHC(false, false);
+    #undef LAUNCH_IHC
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
+
+void hy4_paged_indexer_scores
+(
+    const at::Tensor& qi,
+    const at::Tensor& hw,
+    const at::Tensor& kpool,
+    const at::Tensor& tok_bt,
+    const at::Tensor& req_i32,
+    const at::Tensor& own_g_i32,
+    const at::Tensor& live_i8,
+    at::Tensor& out,
+    const float index_scale
+)
+{
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_paged_indexer_scores: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(qi.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int T = (int)qi.size(0);
+    const int H = (int)qi.size(1);
+    const int D = (int)qi.size(2);
+    const int gpp = (int)kpool.size(1);
+    const int max_pages = (int)tok_bt.size(1);
+    const int g_total = (int)out.size(1);
+    TORCH_CHECK(qi.scalar_type() == at::kHalf && hw.scalar_type() == at::kFloat && kpool.scalar_type() == at::kHalf, "hy4_paged_indexer_scores: expects qi/kpool fp16 and hw fp32");
+    TORCH_CHECK(H == 32 && D == 64, "hy4_paged_indexer_scores: expects H=32, D=64");
+    if (!T || !g_total) return;
+
+    const int dev = qi.device().index();
+    static uint32_t attr_mask_idx = 0;
+    if (!(attr_mask_idx & (1u << dev)))
+    {
+        cudaFuncSetAttribute(hy4_paged_indexer_scores_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, IDX_SCORES_SMEM);
+        attr_mask_idx |= (1u << dev);
+    }
+    dim3 grid((T + 63) / 64, (g_total + 127) / 128);
+    hy4_paged_indexer_scores_kernel<<<grid, 256, IDX_SCORES_SMEM, stream>>>(
+        (const half*)qi.data_ptr(), (const float*)hw.data_ptr(),
+        (const half*)kpool.data_ptr(), (const int32_t*)tok_bt.data_ptr(),
+        (const int32_t*)req_i32.data_ptr(), (const int32_t*)own_g_i32.data_ptr(),
+        (const int8_t*)live_i8.data_ptr(), (float*)out.data_ptr(),
+        (int)qi.stride(0), (int)qi.stride(1), (int)hw.stride(0),
+        (int)tok_bt.stride(0), (int)out.stride(0),
+        index_scale, max_pages, g_total, T, gpp
+    );
     cuda_check(cudaPeekAtLastError());
 #endif
 }

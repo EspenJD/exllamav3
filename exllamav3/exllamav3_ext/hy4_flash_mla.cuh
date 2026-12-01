@@ -39,3 +39,34 @@ void hy4_sliding_mla_prefill
     const int window,
     const bool has_chunk_keys
 );
+
+void hy4_ihc_fused_step
+(
+    const at::Tensor& sub_x,
+    const at::Tensor& w_post,
+    const at::Tensor& streams_in,
+    const at::Tensor& post_prev,
+    const at::Tensor& next_fn,
+    const at::Tensor& next_base,
+    const at::Tensor& next_scale,
+    const at::Tensor& w_next_pre,
+    at::Tensor& streams_out,
+    at::Tensor& post_next,
+    at::Tensor& x_next_fp16,
+    const float rms_eps,
+    const float hc_eps,
+    const float magnitude
+);
+
+void hy4_paged_indexer_scores
+(
+    const at::Tensor& qi,
+    const at::Tensor& hw,
+    const at::Tensor& kpool,
+    const at::Tensor& tok_bt,
+    const at::Tensor& req_i32,
+    const at::Tensor& own_g_i32,
+    const at::Tensor& live_i8,
+    at::Tensor& out,
+    const float index_scale
+);
