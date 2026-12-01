@@ -413,6 +413,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hy4_sliding_mla_prefill", &hy4_sliding_mla_prefill, "hy4_sliding_mla_prefill");
     m.def("hy4_ihc_fused_step", &hy4_ihc_fused_step, "hy4_ihc_fused_step");
     m.def("hy4_paged_indexer_scores", &hy4_paged_indexer_scores, "hy4_paged_indexer_scores");
+    m.def("hy4_paged_dsa_mla_decode", &hy4_paged_dsa_mla_decode, "hy4_paged_dsa_mla_decode");
+    m.def("hy4_dfly_paged_mla_decode", &hy4_dfly_paged_mla_decode, "hy4_dfly_paged_mla_decode");
+    m.def("hy4_sliding_mla_decode", &hy4_sliding_mla_decode, "hy4_sliding_mla_decode");
     m.def("hy4_ihc_fused_step_decode", &hy4_ihc_fused_step_decode, "hy4_ihc_fused_step_decode");
     m.def("hy4_moe_pre_proj_decode", &hy4_moe_pre_proj_decode, "hy4_moe_pre_proj_decode");
     m.def("hy4_moe_post_proj_decode", &hy4_moe_post_proj_decode, "hy4_moe_post_proj_decode");
