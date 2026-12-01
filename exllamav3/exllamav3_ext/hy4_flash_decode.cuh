@@ -60,3 +60,40 @@ void hy4_mla_q_rope_uk_decode
     at::Tensor& q_pe
 );
 
+
+void hy4_group_keys_write_kpool
+(
+    const at::Tensor& members,
+    const at::Tensor& ix_kv,
+    const at::Tensor& ix_kg,
+    const at::Tensor& ix_ape,
+    const at::Tensor& ix_k_norm,
+    const at::Tensor& start_pos,
+    const at::Tensor& inv_freq,
+    const at::Tensor& safe_page,
+    const at::Tensor& g_in_page,
+    const at::Tensor& valid_kpool,
+    at::Tensor& kpool_pages,
+    const float eps
+);
+
+void hy4_dfly_res_postnorm_prenorm
+(
+    const at::Tensor& h_in,
+    const at::Tensor& sub_bf16,
+    const at::Tensor& w_post,
+    const at::Tensor& w_next_pre,
+    at::Tensor& h_out,
+    at::Tensor& u_out_fp16,
+    const float eps
+);
+
+void hy4_dfly_res_add_prenorm
+(
+    const at::Tensor& h_in,
+    const at::Tensor& sub_bf16,
+    const at::Tensor& w_next_pre,
+    at::Tensor& h_out,
+    at::Tensor& u_out_fp16,
+    const float eps
+);

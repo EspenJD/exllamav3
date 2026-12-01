@@ -402,6 +402,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("exl3_moe_otf", &exl3_moe_otf, "exl3_moe_otf");
     m.def("exl3_moe_otf_direct_ws_ints", &exl3_moe_otf_direct_ws_ints, "exl3_moe_otf_direct_ws_ints");
     m.def("exl3_moe_otf_direct", &exl3_moe_otf_direct, "exl3_moe_otf_direct");
+    m.def("exl3_moe_otf_decode", &exl3_moe_otf_decode, "exl3_moe_otf_decode");
     m.def("exl3_moe_gather", &exl3_moe_gather, "exl3_moe_gather");
     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
 
@@ -417,6 +418,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hy4_moe_post_proj_decode", &hy4_moe_post_proj_decode, "hy4_moe_post_proj_decode");
     m.def("hy4_mla_uv_gate_decode", &hy4_mla_uv_gate_decode, "hy4_mla_uv_gate_decode");
     m.def("hy4_mla_q_rope_uk_decode", &hy4_mla_q_rope_uk_decode, "hy4_mla_q_rope_uk_decode");
+    m.def("hy4_group_keys_write_kpool", &hy4_group_keys_write_kpool, "hy4_group_keys_write_kpool");
+    m.def("hy4_dfly_res_postnorm_prenorm", &hy4_dfly_res_postnorm_prenorm, "hy4_dfly_res_postnorm_prenorm");
+    m.def("hy4_dfly_res_add_prenorm", &hy4_dfly_res_add_prenorm, "hy4_dfly_res_add_prenorm");
 
     #include "libtorch/linear_bc.h"
     #include "libtorch/gated_delta_net_bc.h"

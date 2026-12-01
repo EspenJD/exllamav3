@@ -74,3 +74,34 @@ void exl3_moe_otf_direct
     const bool down_mul1,
     const float act_limit
 );
+
+void exl3_moe_otf_decode
+(
+    const at::Tensor& hidden_state,       // (bsz, hidden_dim) fp16, bsz <= 64
+    const at::Tensor& sel,                // (bsz, topk) int64
+    const at::Tensor& rw,                 // (bsz, topk) fp16
+    const at::Tensor& temp_inter_g,       // (a_total, intermediate_dim) fp16
+    const at::Tensor& temp_state_gu,      // (a_total, hidden_dim) fp32 (aliased as temp_state_g/u fp16!)
+    at::Tensor& out_f32,                  // (bsz, hidden_dim) fp32
+    const at::Tensor& ws,                 // int32 workspace
+    const int act_function,
+    const float K_gate,
+    const float K_up,
+    const float K_down,
+    const at::Tensor& gate_ptrs_trellis,
+    const at::Tensor& gate_ptrs_suh,
+    const at::Tensor& gate_ptrs_svh,
+    const at::Tensor& up_ptrs_trellis,
+    const at::Tensor& up_ptrs_suh,
+    const at::Tensor& up_ptrs_svh,
+    const at::Tensor& down_ptrs_trellis,
+    const at::Tensor& down_ptrs_suh,
+    const at::Tensor& down_ptrs_svh,
+    const bool gate_mcg,
+    const bool gate_mul1,
+    const bool up_mcg,
+    const bool up_mul1,
+    const bool down_mcg,
+    const bool down_mul1,
+    const float act_limit
+);

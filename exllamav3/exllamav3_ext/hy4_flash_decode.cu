@@ -766,6 +766,305 @@ void hy4_mla_q_rope_uk_decode_kernel(
     }
 }
 
+
+// =========================================================================
+// 6. hy4_group_keys_write_kpool:
+//    Fuses all 10 ops of _group_keys + indexed_write_kpool into 1 kernel!
+//    Grid: (T,), Block: 128 threads (1 thread per dim d = 0..127).
+//    Instant 1-cycle exit when !valid_kpool[t] (75% of tokens!).
+//    Uses linearity: sum_j sm[j] * (ix_kv @ m[j]) == ix_kv @ (sum_j sm[j] * m[j]) (4x fewer FLOPs!).
+// =========================================================================
+template <bool IS_MROPE>
+__global__ __launch_bounds__(128, 4)
+void hy4_group_keys_write_kpool_kernel(
+    const half* __restrict__ members,       // (T, 4, 128) fp16
+    const float* __restrict__ ix_kv,        // (128, 128) fp32
+    const float* __restrict__ ix_kg,        // (128,) fp32
+    const float* __restrict__ ix_ape,       // (4,) fp32
+    const float* __restrict__ ix_k_norm,    // (128,) fp32
+    const int64_t* __restrict__ start_pos,  // (T,) or (T, 3) int64
+    const float* __restrict__ inv_freq,     // (32,) fp32
+    const int64_t* __restrict__ safe_page,  // (T,) int64
+    const int64_t* __restrict__ g_in_page,  // (T,) int64
+    const uint8_t* __restrict__ valid_kpool,// (T,) bool
+    half* __restrict__ kpool_pages,         // (num_pages, gpp, 128) fp16
+    const size_t kp_s0, const size_t kp_s1,
+    const float eps
+) {
+    const int t = blockIdx.x;
+    if (!valid_kpool[t]) return;
+
+    const int d = threadIdx.x; // 0..127
+    const int wid = d >> 5;
+    const int lane = d & 31;
+
+    __shared__ float sh_m[4][128];
+    __shared__ float sh_red[4][4];
+    __shared__ float sh_sm[4];
+    __shared__ float sh_wm[128];
+    __shared__ float sh_normed[128];
+    __shared__ float sh_inv;
+
+    const half* mt = members + (size_t)t * 4 * 128;
+    const float kg = __ldg(ix_kg + d);
+    float gdot[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float mv = __half2float(mt[j * 128 + d]);
+        sh_m[j][d] = mv;
+        float prod = mv * kg;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_xor_sync(0xffffffff, prod, off);
+        gdot[j] = prod;
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) sh_red[wid][j] = gdot[j];
+    }
+    __syncthreads();
+
+    if (d == 0) {
+        float gl[4];
+        float mx = -1e30f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            gl[j] = sh_red[0][j] + sh_red[1][j] + sh_red[2][j] + sh_red[3][j] + ix_ape[j];
+            if (gl[j] > mx) mx = gl[j];
+        }
+        float s = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) { gl[j] = expf(gl[j] - mx); s += gl[j]; }
+        float inv_s = 1.0f / s;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) sh_sm[j] = gl[j] * inv_s;
+    }
+    __syncthreads();
+
+    // Linearity: weighted average vector wm[0..127]
+    sh_wm[d] = sh_sm[0] * sh_m[0][d] + sh_sm[1] * sh_m[1][d] + sh_sm[2] * sh_m[2][d] + sh_sm[3] * sh_m[3][d];
+    __syncthreads();
+
+    // One 128x128 matvec: thread d computes dot(ix_kv[d, :], sh_wm[:])
+    const float4* row4 = reinterpret_cast<const float4*>(ix_kv + (size_t)d * 128);
+    const float4* wm4  = reinterpret_cast<const float4*>(sh_wm);
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int k = 0; k < 32; ++k) {
+        float4 a = __ldg(row4 + k);
+        float4 b = wm4[k];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+
+    // RMSNorm (exact FP32)
+    float ss = acc * acc;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, off);
+    if (lane == 0) sh_red[wid][0] = ss;
+    __syncthreads();
+    if (d == 0) {
+        float tot = sh_red[0][0] + sh_red[1][0] + sh_red[2][0] + sh_red[3][0];
+        sh_inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
+    }
+    __syncthreads();
+
+    // Round through FP16 to match rms_norm_fp16 -> rope_tail_fp16 exact contract!
+    half h_normed = __float2half(acc * sh_inv * __ldg(ix_k_norm + d));
+    sh_normed[d] = __half2float(h_normed);
+    __syncthreads();
+
+    half* dst = kpool_pages + (size_t)safe_page[t] * kp_s0 + (size_t)g_in_page[t] * kp_s1;
+    if (d < 64) {
+        dst[d] = h_normed;
+    } else if (d < 96) {
+        // Interleaved RoPE on tail 64..127 (32 pairs, threads 64..95)
+        int p = d - 64;
+        float pv;
+        if constexpr (IS_MROPE) {
+            int plane = (p < 30 && (p % 3) == 1) ? 1 : ((p < 30 && (p % 3) == 2) ? 2 : 0);
+            pv = (float)start_pos[(size_t)t * 3 + plane];
+        } else {
+            pv = (float)start_pos[t];
+        }
+        double ang = (double)(pv * inv_freq[p]);
+        float c = __bfloat162float(__float2bfloat16((float)cos(ang)));
+        float s = __bfloat162float(__float2bfloat16((float)sin(ang)));
+        float x0 = sh_normed[64 + 2 * p];
+        float x1 = sh_normed[64 + 2 * p + 1];
+        dst[64 + 2 * p]     = __float2half(x0 * c - x1 * s);
+        dst[64 + 2 * p + 1] = __float2half(x1 * c + x0 * s);
+    }
+}
+
+// =========================================================================
+// 7. DFly2 Fused Residual + PostNorm + PreNorm kernels (D = 3072, 256 threads)
+// =========================================================================
+template <bool W_POST_BF16, bool W_PRE_BF16>
+__global__ __launch_bounds__(256, 4)
+void hy4_dfly_res_postnorm_prenorm_kernel(
+    const float* __restrict__ h_in,
+    const __nv_bfloat16* __restrict__ sub_bf16,
+    const void* __restrict__ w_post,
+    const void* __restrict__ w_pre,
+    float* __restrict__ h_out,
+    half* __restrict__ u_out_fp16,
+    const float eps
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float sh_red[8];
+    __shared__ float sh_inv;
+
+    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(sub_bf16 + (size_t)r * 3072);
+    float sub_reg[12];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        int b = (k * 256 + tid) * 2;
+        float2 f0 = __bfloat1622float2(s2[b]);
+        float2 f1 = __bfloat1622float2(s2[b + 1]);
+        sub_reg[k*4+0] = f0.x; sub_reg[k*4+1] = f0.y; sub_reg[k*4+2] = f1.x; sub_reg[k*4+3] = f1.y;
+        ss += f0.x*f0.x + f0.y*f0.y + f1.x*f1.x + f1.y*f1.y;
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, d);
+    if (lane == 0) sh_red[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sh_red[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
+        if (lane == 0) sh_inv = rsqrtf(v * (1.0f / 3072.0f) + eps);
+    }
+    __syncthreads();
+    const float inv1 = sh_inv;
+
+    const float4* hi4 = reinterpret_cast<const float4*>(h_in + (size_t)r * 3072);
+    float4* ho4 = reinterpret_cast<float4*>(h_out + (size_t)r * 3072);
+    float4 h_reg[3];
+    float hss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        int idx4 = k * 256 + tid;
+        float4 hv = hi4[idx4];
+        if constexpr (W_POST_BF16) {
+            const __nv_bfloat162* wp2 = reinterpret_cast<const __nv_bfloat162*>(w_post) + idx4 * 2;
+            float2 w0 = __bfloat1622float2(__ldg(wp2));
+            float2 w1 = __bfloat1622float2(__ldg(wp2 + 1));
+            hv.x += sub_reg[k*4+0] * inv1 * w0.x;
+            hv.y += sub_reg[k*4+1] * inv1 * w0.y;
+            hv.z += sub_reg[k*4+2] * inv1 * w1.x;
+            hv.w += sub_reg[k*4+3] * inv1 * w1.y;
+        } else {
+            float4 wv = __ldg(reinterpret_cast<const float4*>(w_post) + idx4);
+            hv.x += sub_reg[k*4+0] * inv1 * wv.x;
+            hv.y += sub_reg[k*4+1] * inv1 * wv.y;
+            hv.z += sub_reg[k*4+2] * inv1 * wv.z;
+            hv.w += sub_reg[k*4+3] * inv1 * wv.w;
+        }
+        ho4[idx4] = hv;
+        h_reg[k] = hv;
+        hss += hv.x*hv.x + hv.y*hv.y + hv.z*hv.z + hv.w*hv.w;
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) hss += __shfl_xor_sync(0xffffffff, hss, d);
+    if (lane == 0) sh_red[wid] = hss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sh_red[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
+        if (lane == 0) sh_inv = rsqrtf(v * (1.0f / 3072.0f) + eps);
+    }
+    __syncthreads();
+    const float inv2 = sh_inv;
+
+    half2* u2 = reinterpret_cast<half2*>(u_out_fp16 + (size_t)r * 3072);
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        int idx4 = k * 256 + tid;
+        int b = idx4 * 2;
+        if constexpr (W_PRE_BF16) {
+            const __nv_bfloat162* wn2 = reinterpret_cast<const __nv_bfloat162*>(w_pre) + b;
+            float2 w0 = __bfloat1622float2(__ldg(wn2));
+            float2 w1 = __bfloat1622float2(__ldg(wn2 + 1));
+            u2[b]     = __floats2half2_rn(h_reg[k].x * inv2 * w0.x, h_reg[k].y * inv2 * w0.y);
+            u2[b + 1] = __floats2half2_rn(h_reg[k].z * inv2 * w1.x, h_reg[k].w * inv2 * w1.y);
+        } else {
+            float4 wv = __ldg(reinterpret_cast<const float4*>(w_pre) + idx4);
+            u2[b]     = __floats2half2_rn(h_reg[k].x * inv2 * wv.x, h_reg[k].y * inv2 * wv.y);
+            u2[b + 1] = __floats2half2_rn(h_reg[k].z * inv2 * wv.z, h_reg[k].w * inv2 * wv.w);
+        }
+    }
+}
+
+template <bool W_PRE_BF16>
+__global__ __launch_bounds__(256, 4)
+void hy4_dfly_res_add_prenorm_kernel(
+    const float* __restrict__ h_in,
+    const __nv_bfloat16* __restrict__ sub_bf16,
+    const void* __restrict__ w_pre,
+    float* __restrict__ h_out,
+    half* __restrict__ u_out_fp16,
+    const float eps
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float sh_red[8];
+    __shared__ float sh_inv;
+
+    const float4* hi4 = reinterpret_cast<const float4*>(h_in + (size_t)r * 3072);
+    float4* ho4 = reinterpret_cast<float4*>(h_out + (size_t)r * 3072);
+    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(sub_bf16 + (size_t)r * 3072);
+    float4 h_reg[3];
+    float hss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        int idx4 = k * 256 + tid;
+        int b = idx4 * 2;
+        float4 hv = hi4[idx4];
+        float2 f0 = __bfloat1622float2(s2[b]);
+        float2 f1 = __bfloat1622float2(s2[b + 1]);
+        hv.x += f0.x; hv.y += f0.y; hv.z += f1.x; hv.w += f1.y;
+        ho4[idx4] = hv;
+        h_reg[k] = hv;
+        hss += hv.x*hv.x + hv.y*hv.y + hv.z*hv.z + hv.w*hv.w;
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) hss += __shfl_xor_sync(0xffffffff, hss, d);
+    if (lane == 0) sh_red[wid] = hss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sh_red[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
+        if (lane == 0) sh_inv = rsqrtf(v * (1.0f / 3072.0f) + eps);
+    }
+    __syncthreads();
+    const float inv = sh_inv;
+
+    half2* u2 = reinterpret_cast<half2*>(u_out_fp16 + (size_t)r * 3072);
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        int idx4 = k * 256 + tid;
+        int b = idx4 * 2;
+        if constexpr (W_PRE_BF16) {
+            const __nv_bfloat162* wn2 = reinterpret_cast<const __nv_bfloat162*>(w_pre) + b;
+            float2 w0 = __bfloat1622float2(__ldg(wn2));
+            float2 w1 = __bfloat1622float2(__ldg(wn2 + 1));
+            u2[b]     = __floats2half2_rn(h_reg[k].x * inv * w0.x, h_reg[k].y * inv * w0.y);
+            u2[b + 1] = __floats2half2_rn(h_reg[k].z * inv * w1.x, h_reg[k].w * inv * w1.y);
+        } else {
+            float4 wv = __ldg(reinterpret_cast<const float4*>(w_pre) + idx4);
+            u2[b]     = __floats2half2_rn(h_reg[k].x * inv * wv.x, h_reg[k].y * inv * wv.y);
+            u2[b + 1] = __floats2half2_rn(h_reg[k].z * inv * wv.z, h_reg[k].w * inv * wv.w);
+        }
+    }
+}
+
 } // namespace
 
 #endif // !defined(USE_ROCM)
@@ -985,3 +1284,102 @@ void hy4_mla_q_rope_uk_decode(
 #endif
 }
 
+
+void hy4_group_keys_write_kpool(
+    const at::Tensor& members,
+    const at::Tensor& ix_kv,
+    const at::Tensor& ix_kg,
+    const at::Tensor& ix_ape,
+    const at::Tensor& ix_k_norm,
+    const at::Tensor& start_pos,
+    const at::Tensor& inv_freq,
+    const at::Tensor& safe_page,
+    const at::Tensor& g_in_page,
+    const at::Tensor& valid_kpool,
+    at::Tensor& kpool_pages,
+    const float eps
+) {
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_group_keys_write_kpool: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(members.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int T = (int)members.size(0);
+    if (!T) return;
+    TORCH_CHECK(members.size(1) == 4 && members.size(2) == 128 && members.scalar_type() == at::kHalf,
+                "hy4_group_keys_write_kpool: expects members (T,4,128) fp16");
+    TORCH_CHECK(ix_kv.scalar_type() == at::kFloat && ix_kg.scalar_type() == at::kFloat &&
+                ix_ape.scalar_type() == at::kFloat && ix_k_norm.scalar_type() == at::kFloat,
+                "hy4_group_keys_write_kpool: expects fp32 indexer weights");
+    const bool is_mrope = (start_pos.dim() == 2);
+    const size_t kp_s0 = (size_t)kpool_pages.stride(0);
+    const size_t kp_s1 = (size_t)kpool_pages.stride(1);
+    if (is_mrope) {
+        hy4_group_keys_write_kpool_kernel<true><<<T, 128, 0, stream>>>(
+            (const half*)members.data_ptr(), (const float*)ix_kv.data_ptr(), (const float*)ix_kg.data_ptr(),
+            (const float*)ix_ape.data_ptr(), (const float*)ix_k_norm.data_ptr(), (const int64_t*)start_pos.data_ptr(),
+            (const float*)inv_freq.data_ptr(), (const int64_t*)safe_page.data_ptr(), (const int64_t*)g_in_page.data_ptr(),
+            (const uint8_t*)valid_kpool.data_ptr(), (half*)kpool_pages.data_ptr(), kp_s0, kp_s1, eps);
+    } else {
+        hy4_group_keys_write_kpool_kernel<false><<<T, 128, 0, stream>>>(
+            (const half*)members.data_ptr(), (const float*)ix_kv.data_ptr(), (const float*)ix_kg.data_ptr(),
+            (const float*)ix_ape.data_ptr(), (const float*)ix_k_norm.data_ptr(), (const int64_t*)start_pos.data_ptr(),
+            (const float*)inv_freq.data_ptr(), (const int64_t*)safe_page.data_ptr(), (const int64_t*)g_in_page.data_ptr(),
+            (const uint8_t*)valid_kpool.data_ptr(), (half*)kpool_pages.data_ptr(), kp_s0, kp_s1, eps);
+    }
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
+
+void hy4_dfly_res_postnorm_prenorm(
+    const at::Tensor& h_in,
+    const at::Tensor& sub_bf16,
+    const at::Tensor& w_post,
+    const at::Tensor& w_next_pre,
+    at::Tensor& h_out,
+    at::Tensor& u_out_fp16,
+    const float eps
+) {
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_dfly_res_postnorm_prenorm: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(h_in.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int R = (int)h_in.size(0);
+    if (!R) return;
+    TORCH_CHECK(h_in.size(1) == 3072 && h_in.scalar_type() == at::kFloat && sub_bf16.scalar_type() == at::kBFloat16,
+                "hy4_dfly_res_postnorm_prenorm: expects (R,3072) fp32 h_in and bf16 sub");
+    const bool wp_bf16 = (w_post.scalar_type() == at::kBFloat16);
+    const bool wn_bf16 = (w_next_pre.scalar_type() == at::kBFloat16);
+    if (wp_bf16 && wn_bf16)       hy4_dfly_res_postnorm_prenorm_kernel<true, true><<<R, 256, 0, stream>>>((const float*)h_in.data_ptr(), (const __nv_bfloat16*)sub_bf16.data_ptr(), w_post.data_ptr(), w_next_pre.data_ptr(), (float*)h_out.data_ptr(), (half*)u_out_fp16.data_ptr(), eps);
+    else if (wp_bf16 && !wn_bf16) hy4_dfly_res_postnorm_prenorm_kernel<true, false><<<R, 256, 0, stream>>>((const float*)h_in.data_ptr(), (const __nv_bfloat16*)sub_bf16.data_ptr(), w_post.data_ptr(), w_next_pre.data_ptr(), (float*)h_out.data_ptr(), (half*)u_out_fp16.data_ptr(), eps);
+    else if (!wp_bf16 && wn_bf16) hy4_dfly_res_postnorm_prenorm_kernel<false, true><<<R, 256, 0, stream>>>((const float*)h_in.data_ptr(), (const __nv_bfloat16*)sub_bf16.data_ptr(), w_post.data_ptr(), w_next_pre.data_ptr(), (float*)h_out.data_ptr(), (half*)u_out_fp16.data_ptr(), eps);
+    else                          hy4_dfly_res_postnorm_prenorm_kernel<false, false><<<R, 256, 0, stream>>>((const float*)h_in.data_ptr(), (const __nv_bfloat16*)sub_bf16.data_ptr(), w_post.data_ptr(), w_next_pre.data_ptr(), (float*)h_out.data_ptr(), (half*)u_out_fp16.data_ptr(), eps);
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
+
+void hy4_dfly_res_add_prenorm(
+    const at::Tensor& h_in,
+    const at::Tensor& sub_bf16,
+    const at::Tensor& w_next_pre,
+    at::Tensor& h_out,
+    at::Tensor& u_out_fp16,
+    const float eps
+) {
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_dfly_res_add_prenorm: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(h_in.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int R = (int)h_in.size(0);
+    if (!R) return;
+    TORCH_CHECK(h_in.size(1) == 3072 && h_in.scalar_type() == at::kFloat && sub_bf16.scalar_type() == at::kBFloat16,
+                "hy4_dfly_res_add_prenorm: expects (R,3072) fp32 h_in and bf16 sub");
+    if (w_next_pre.scalar_type() == at::kBFloat16)
+        hy4_dfly_res_add_prenorm_kernel<true><<<R, 256, 0, stream>>>((const float*)h_in.data_ptr(), (const __nv_bfloat16*)sub_bf16.data_ptr(), w_next_pre.data_ptr(), (float*)h_out.data_ptr(), (half*)u_out_fp16.data_ptr(), eps);
+    else
+        hy4_dfly_res_add_prenorm_kernel<false><<<R, 256, 0, stream>>>((const float*)h_in.data_ptr(), (const __nv_bfloat16*)sub_bf16.data_ptr(), w_next_pre.data_ptr(), (float*)h_out.data_ptr(), (half*)u_out_fp16.data_ptr(), eps);
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
