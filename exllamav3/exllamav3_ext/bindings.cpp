@@ -38,6 +38,7 @@
 #include "quant/exl3_moe_heavy.cuh"
 #include "quant/exl3_moe_otf.cuh"
 #include "hy4_flash_mla.cuh"
+#include "hy4_flash_decode.cuh"
 #include "quant/exl3_moe_coop.cuh"
 
 #include "generator/strings.h"
@@ -411,6 +412,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hy4_sliding_mla_prefill", &hy4_sliding_mla_prefill, "hy4_sliding_mla_prefill");
     m.def("hy4_ihc_fused_step", &hy4_ihc_fused_step, "hy4_ihc_fused_step");
     m.def("hy4_paged_indexer_scores", &hy4_paged_indexer_scores, "hy4_paged_indexer_scores");
+    m.def("hy4_ihc_fused_step_decode", &hy4_ihc_fused_step_decode, "hy4_ihc_fused_step_decode");
+    m.def("hy4_moe_pre_proj_decode", &hy4_moe_pre_proj_decode, "hy4_moe_pre_proj_decode");
+    m.def("hy4_moe_post_proj_decode", &hy4_moe_post_proj_decode, "hy4_moe_post_proj_decode");
+    m.def("hy4_mla_uv_gate_decode", &hy4_mla_uv_gate_decode, "hy4_mla_uv_gate_decode");
+    m.def("hy4_mla_q_rope_uk_decode", &hy4_mla_q_rope_uk_decode, "hy4_mla_q_rope_uk_decode");
 
     #include "libtorch/linear_bc.h"
     #include "libtorch/gated_delta_net_bc.h"
