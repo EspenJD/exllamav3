@@ -421,6 +421,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hy4_group_keys_write_kpool", &hy4_group_keys_write_kpool, "hy4_group_keys_write_kpool");
     m.def("hy4_dfly_res_postnorm_prenorm", &hy4_dfly_res_postnorm_prenorm, "hy4_dfly_res_postnorm_prenorm");
     m.def("hy4_dfly_res_add_prenorm", &hy4_dfly_res_add_prenorm, "hy4_dfly_res_add_prenorm");
+    m.def("hy4_linear_decode_fp16", &hy4_linear_decode_fp16, "hy4_linear_decode_fp16");
+    m.def("hy4_linear_decode_bf16", &hy4_linear_decode_bf16, "hy4_linear_decode_bf16");
+    m.def("hy4_linear_dual_decode_fp16", &hy4_linear_dual_decode_fp16, "hy4_linear_dual_decode_fp16");
+    m.def("hy4_mlp_gu_silu_decode_fp16", &hy4_mlp_gu_silu_decode_fp16, "hy4_mlp_gu_silu_decode_fp16");
+    m.def("hy4_dfly_corr_act_decode_fp16", &hy4_dfly_corr_act_decode_fp16, "hy4_dfly_corr_act_decode_fp16");
+    m.def("hy4_linear_add_f32_decode", &hy4_linear_add_f32_decode, "hy4_linear_add_f32_decode");
 
     #include "libtorch/linear_bc.h"
     #include "libtorch/gated_delta_net_bc.h"

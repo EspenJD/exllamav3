@@ -97,3 +97,51 @@ void hy4_dfly_res_add_prenorm
     at::Tensor& u_out_fp16,
     const float eps
 );
+
+void hy4_linear_decode_fp16
+(
+    const at::Tensor& x,
+    const at::Tensor& w,
+    at::Tensor& out,
+    const int force_bn
+);
+
+void hy4_linear_decode_bf16
+(
+    const at::Tensor& x,
+    const at::Tensor& w,
+    at::Tensor& out_bf16,
+    const int force_bn
+);
+
+void hy4_linear_dual_decode_fp16
+(
+    const at::Tensor& x,
+    const at::Tensor& w1,
+    const at::Tensor& w2,
+    at::Tensor& out1,
+    at::Tensor& out2
+);
+
+void hy4_mlp_gu_silu_decode_fp16
+(
+    const at::Tensor& x,
+    const at::Tensor& w_gu,
+    at::Tensor& out_act
+);
+
+void hy4_dfly_corr_act_decode_fp16
+(
+    const at::Tensor& e_norm,
+    const at::Tensor& w_corr_e_gu,
+    const at::Tensor& h_gu,
+    at::Tensor& out_act
+);
+
+void hy4_linear_add_f32_decode
+(
+    const at::Tensor& x,
+    const at::Tensor& w,
+    const at::Tensor& residual_fp16,
+    at::Tensor& out_f32
+);

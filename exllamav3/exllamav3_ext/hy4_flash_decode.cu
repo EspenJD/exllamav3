@@ -1383,3 +1383,454 @@ void hy4_dfly_res_add_prenorm(
     cuda_check(cudaPeekAtLastError());
 #endif
 }
+
+// =========================================================================
+// Wave 9: HBM-saturating SM120 TC decode GEMM family (M <= 48, 0 extra VRAM)
+// =========================================================================
+
+// OUT_MODE: 0 = FP16, 1 = BF16, 2 = FP32 + residual_fp16
+template<int M_TILES, int BN_TILES, int OUT_MODE>
+__global__ __launch_bounds__(128, 3)
+void hy4_linear_decode_kernel(
+    const half* __restrict__ x,
+    const half* __restrict__ w,
+    const half* __restrict__ residual_fp16,
+    void* __restrict__ out,
+    int M, int K, int N
+) {
+    constexpr int M_PAD = M_TILES * 16;
+    constexpr int BN = BN_TILES * 8;
+    constexpr int BK = 128;
+
+    const int col_base = blockIdx.x * BN;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    union SmemUnion {
+        struct {
+            half a[2][M_PAD][136];
+            half w[2][BN][136];
+        } st;
+        float red[4][M_PAD][BN];
+    };
+    __shared__ SmemUnion smem;
+
+    const int n_tiles = K / BK;
+    const int k_warp = warp * 32;
+    const int a_row0 = tid >> 4;
+    const int a_col0 = (tid & 15) << 3;
+
+    auto issue_tile = [&](int t, int s) {
+        int k_off = t * BK;
+        #pragma unroll
+        for (int r = a_row0; r < M_PAD; r += 8) {
+            if (r < M) d_cp_async16(&smem.st.a[s][r][a_col0], x + (size_t)r * K + k_off + a_col0);
+            else *reinterpret_cast<uint4*>(&smem.st.a[s][r][a_col0]) = make_uint4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int r = a_row0; r < BN; r += 8) {
+            int gr = col_base + r;
+            if (gr < N) d_cp_async16(&smem.st.w[s][r][a_col0], w + (size_t)gr * K + k_off + a_col0);
+            else *reinterpret_cast<uint4*>(&smem.st.w[s][r][a_col0]) = make_uint4(0, 0, 0, 0);
+        }
+        d_cp_async_commit();
+    };
+
+    issue_tile(0, 0);
+
+    float acc[M_TILES][BN_TILES][4];
+    #pragma unroll
+    for (int m = 0; m < M_TILES; ++m)
+        #pragma unroll
+        for (int n = 0; n < BN_TILES; ++n)
+            acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
+
+    for (int t = 0; t < n_tiles; ++t) {
+        if (t + 1 < n_tiles) { issue_tile(t + 1, (t + 1) & 1); d_cp_async_wait<1>(); } else { d_cp_async_wait<0>(); }
+        __syncthreads();
+        int s = t & 1;
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            int k_sub = k_warp + kk * 16;
+            uint32_t b0[BN_TILES], b1[BN_TILES];
+            #pragma unroll
+            for (int n = 0; n < BN_TILES; ++n)
+                d_ldmatrix_x2(b0[n], b1[n], &smem.st.w[s][n * 8 + (lane & 7)][k_sub + ((lane >> 3) & 1) * 8]);
+            #pragma unroll
+            for (int m = 0; m < M_TILES; ++m) {
+                uint32_t a0, a1, a2, a3;
+                d_ldmatrix_x4(a0, a1, a2, a3, &smem.st.a[s][m * 16 + (lane & 15)][k_sub + ((lane >> 4) & 1) * 8]);
+                #pragma unroll
+                for (int n = 0; n < BN_TILES; ++n)
+                    d_mma_m16n8k16(acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3],
+                        a0, a1, a2, a3, b0[n], b1[n],
+                        acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int r0 = lane >> 2, r1 = r0 + 8, c0 = (lane & 3) << 1;
+    #pragma unroll
+    for (int m = 0; m < M_TILES; ++m)
+        #pragma unroll
+        for (int n = 0; n < BN_TILES; ++n) {
+            smem.red[warp][m * 16 + r0][n * 8 + c0]     = acc[m][n][0];
+            smem.red[warp][m * 16 + r0][n * 8 + c0 + 1] = acc[m][n][1];
+            smem.red[warp][m * 16 + r1][n * 8 + c0]     = acc[m][n][2];
+            smem.red[warp][m * 16 + r1][n * 8 + c0 + 1] = acc[m][n][3];
+        }
+    __syncthreads();
+
+    const int n_valid = (col_base + BN <= N) ? BN : (N - col_base);
+    const int total = M * n_valid;
+    for (int idx = tid; idx < total; idx += 128) {
+        int m = idx / n_valid;
+        int n = idx % n_valid;
+        float v = smem.red[0][m][n] + smem.red[1][m][n] + smem.red[2][m][n] + smem.red[3][m][n];
+        size_t off = (size_t)m * N + col_base + n;
+        if constexpr (OUT_MODE == 0) {
+            reinterpret_cast<half*>(out)[off] = __float2half(v);
+        } else if constexpr (OUT_MODE == 1) {
+            reinterpret_cast<__nv_bfloat16*>(out)[off] = __float2bfloat16(v);
+        } else {
+            reinterpret_cast<float*>(out)[off] = __half2float(residual_fp16[off]) + v;
+        }
+    }
+}
+
+template<int M_TILES>
+__global__ __launch_bounds__(128, 3)
+void hy4_linear_dual_decode_fp16_kernel(
+    const half* __restrict__ x,
+    const half* __restrict__ w1,
+    const half* __restrict__ w2,
+    half* __restrict__ out1,
+    half* __restrict__ out2,
+    int M, int K, int N1, int N2
+) {
+    constexpr int M_PAD = M_TILES * 16;
+    constexpr int BN_TILES = 4;
+    constexpr int BN = 32;
+    constexpr int BK = 128;
+
+    const int n1_blks = N1 / BN;
+    const int bid = blockIdx.x;
+    const bool is_w2 = (bid >= n1_blks);
+    const int col_base = is_w2 ? ((bid - n1_blks) * BN) : (bid * BN);
+    const half* w_ptr = is_w2 ? (w2 + (size_t)col_base * K) : (w1 + (size_t)col_base * K);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    union SmemUnion {
+        struct { half a[2][M_PAD][136]; half w[2][BN][136]; } st;
+        float red[4][M_PAD][BN];
+    };
+    __shared__ SmemUnion smem;
+
+    const int n_tiles = K / BK;
+    const int k_warp = warp * 32;
+    const int a_row0 = tid >> 4;
+    const int a_col0 = (tid & 15) << 3;
+
+    auto issue_tile = [&](int t, int s) {
+        int k_off = t * BK;
+        #pragma unroll
+        for (int r = a_row0; r < M_PAD; r += 8) {
+            if (r < M) d_cp_async16(&smem.st.a[s][r][a_col0], x + (size_t)r * K + k_off + a_col0);
+            else *reinterpret_cast<uint4*>(&smem.st.a[s][r][a_col0]) = make_uint4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int r = a_row0; r < BN; r += 8)
+            d_cp_async16(&smem.st.w[s][r][a_col0], w_ptr + (size_t)r * K + k_off + a_col0);
+        d_cp_async_commit();
+    };
+
+    issue_tile(0, 0);
+
+    float acc[M_TILES][BN_TILES][4];
+    #pragma unroll
+    for (int m = 0; m < M_TILES; ++m)
+        #pragma unroll
+        for (int n = 0; n < BN_TILES; ++n)
+            acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
+
+    for (int t = 0; t < n_tiles; ++t) {
+        if (t + 1 < n_tiles) { issue_tile(t + 1, (t + 1) & 1); d_cp_async_wait<1>(); } else { d_cp_async_wait<0>(); }
+        __syncthreads();
+        int s = t & 1;
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            int k_sub = k_warp + kk * 16;
+            uint32_t b0[BN_TILES], b1[BN_TILES];
+            #pragma unroll
+            for (int n = 0; n < BN_TILES; ++n)
+                d_ldmatrix_x2(b0[n], b1[n], &smem.st.w[s][n * 8 + (lane & 7)][k_sub + ((lane >> 3) & 1) * 8]);
+            #pragma unroll
+            for (int m = 0; m < M_TILES; ++m) {
+                uint32_t a0, a1, a2, a3;
+                d_ldmatrix_x4(a0, a1, a2, a3, &smem.st.a[s][m * 16 + (lane & 15)][k_sub + ((lane >> 4) & 1) * 8]);
+                #pragma unroll
+                for (int n = 0; n < BN_TILES; ++n)
+                    d_mma_m16n8k16(acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3],
+                        a0, a1, a2, a3, b0[n], b1[n],
+                        acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int r0 = lane >> 2, r1 = r0 + 8, c0 = (lane & 3) << 1;
+    #pragma unroll
+    for (int m = 0; m < M_TILES; ++m)
+        #pragma unroll
+        for (int n = 0; n < BN_TILES; ++n) {
+            smem.red[warp][m * 16 + r0][n * 8 + c0]     = acc[m][n][0];
+            smem.red[warp][m * 16 + r0][n * 8 + c0 + 1] = acc[m][n][1];
+            smem.red[warp][m * 16 + r1][n * 8 + c0]     = acc[m][n][2];
+            smem.red[warp][m * 16 + r1][n * 8 + c0 + 1] = acc[m][n][3];
+        }
+    __syncthreads();
+
+    half* dst = is_w2 ? out2 : out1;
+    const int N_out = is_w2 ? N2 : N1;
+    const int total = M * BN;
+    for (int idx = tid; idx < total; idx += 128) {
+        int m = idx / BN, n = idx % BN;
+        float v = smem.red[0][m][n] + smem.red[1][m][n] + smem.red[2][m][n] + smem.red[3][m][n];
+        dst[(size_t)m * N_out + col_base + n] = __float2half(v);
+    }
+}
+
+template<int M_TILES, bool WITH_HGU>
+__global__ __launch_bounds__(128, 3)
+void hy4_mlp_gu_silu_decode_kernel(
+    const half* __restrict__ x,
+    const half* __restrict__ w_gu,
+    const half* __restrict__ h_gu,
+    half* __restrict__ out_act,
+    int M, int K, int I, int h_gu_stride
+) {
+    constexpr int M_PAD = M_TILES * 16;
+    constexpr int BN_TILES = 4;
+    constexpr int BN = 32;
+    constexpr int GU_N = 16;
+    constexpr int BK = 128;
+
+    const int col_base = blockIdx.x * GU_N;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    union SmemUnion {
+        struct { half a[2][M_PAD][136]; half w[2][BN][136]; } st;
+        float red[4][M_PAD][BN];
+    };
+    __shared__ SmemUnion smem;
+
+    const int n_tiles = K / BK;
+    const int k_warp = warp * 32;
+    const int a_row0 = tid >> 4;
+    const int a_col0 = (tid & 15) << 3;
+    const half* wg_base = w_gu + (size_t)col_base * K;
+    const half* wu_base = w_gu + (size_t)(I + col_base) * K;
+
+    auto issue_tile = [&](int t, int s) {
+        int k_off = t * BK;
+        #pragma unroll
+        for (int r = a_row0; r < M_PAD; r += 8) {
+            if (r < M) d_cp_async16(&smem.st.a[s][r][a_col0], x + (size_t)r * K + k_off + a_col0);
+            else *reinterpret_cast<uint4*>(&smem.st.a[s][r][a_col0]) = make_uint4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int r = a_row0; r < GU_N; r += 8) {
+            d_cp_async16(&smem.st.w[s][r][a_col0], wg_base + (size_t)r * K + k_off + a_col0);
+            d_cp_async16(&smem.st.w[s][GU_N + r][a_col0], wu_base + (size_t)r * K + k_off + a_col0);
+        }
+        d_cp_async_commit();
+    };
+
+    issue_tile(0, 0);
+
+    float acc[M_TILES][BN_TILES][4];
+    #pragma unroll
+    for (int m = 0; m < M_TILES; ++m)
+        #pragma unroll
+        for (int n = 0; n < BN_TILES; ++n)
+            acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
+
+    for (int t = 0; t < n_tiles; ++t) {
+        if (t + 1 < n_tiles) { issue_tile(t + 1, (t + 1) & 1); d_cp_async_wait<1>(); } else { d_cp_async_wait<0>(); }
+        __syncthreads();
+        int s = t & 1;
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            int k_sub = k_warp + kk * 16;
+            uint32_t b0[BN_TILES], b1[BN_TILES];
+            #pragma unroll
+            for (int n = 0; n < BN_TILES; ++n)
+                d_ldmatrix_x2(b0[n], b1[n], &smem.st.w[s][n * 8 + (lane & 7)][k_sub + ((lane >> 3) & 1) * 8]);
+            #pragma unroll
+            for (int m = 0; m < M_TILES; ++m) {
+                uint32_t a0, a1, a2, a3;
+                d_ldmatrix_x4(a0, a1, a2, a3, &smem.st.a[s][m * 16 + (lane & 15)][k_sub + ((lane >> 4) & 1) * 8]);
+                #pragma unroll
+                for (int n = 0; n < BN_TILES; ++n)
+                    d_mma_m16n8k16(acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3],
+                        a0, a1, a2, a3, b0[n], b1[n],
+                        acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int r0 = lane >> 2, r1 = r0 + 8, c0 = (lane & 3) << 1;
+    #pragma unroll
+    for (int m = 0; m < M_TILES; ++m)
+        #pragma unroll
+        for (int n = 0; n < BN_TILES; ++n) {
+            smem.red[warp][m * 16 + r0][n * 8 + c0]     = acc[m][n][0];
+            smem.red[warp][m * 16 + r0][n * 8 + c0 + 1] = acc[m][n][1];
+            smem.red[warp][m * 16 + r1][n * 8 + c0]     = acc[m][n][2];
+            smem.red[warp][m * 16 + r1][n * 8 + c0 + 1] = acc[m][n][3];
+        }
+    __syncthreads();
+
+    const int total = M * GU_N;
+    for (int idx = tid; idx < total; idx += 128) {
+        int m = idx / GU_N, n = idx % GU_N;
+        float g = smem.red[0][m][n] + smem.red[1][m][n] + smem.red[2][m][n] + smem.red[3][m][n];
+        float u = smem.red[0][m][GU_N + n] + smem.red[1][m][GU_N + n] + smem.red[2][m][GU_N + n] + smem.red[3][m][GU_N + n];
+        if constexpr (WITH_HGU) {
+            g += __half2float(h_gu[(size_t)m * h_gu_stride + col_base + n]);
+            u += __half2float(h_gu[(size_t)m * h_gu_stride + I + col_base + n]);
+        }
+        float sg = g / (1.0f + expf(-g));
+        out_act[(size_t)m * I + col_base + n] = __float2half(sg * u);
+    }
+}
+
+void hy4_linear_decode_fp16(const at::Tensor& x, const at::Tensor& w, at::Tensor& out, const int force_bn) {
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_linear_decode_fp16: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)x.size(0), K = (int)x.size(1), N = (int)w.size(0);
+    if (!M) return;
+    TORCH_CHECK(M <= 48 && (K % 128 == 0) && (N % 16 == 0) && x.scalar_type() == at::kHalf && w.scalar_type() == at::kHalf,
+                "hy4_linear_decode_fp16: invalid shape/dtype");
+    const bool use_bn16 = (force_bn == 16) || (force_bn == 0 && N <= 4096);
+    if (use_bn16) {
+        int grid = (N + 15) / 16;
+        if (M <= 16)      hy4_linear_decode_kernel<1, 2, 0><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out.data_ptr(), M, K, N);
+        else if (M <= 32) hy4_linear_decode_kernel<2, 2, 0><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out.data_ptr(), M, K, N);
+        else              hy4_linear_decode_kernel<3, 2, 0><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out.data_ptr(), M, K, N);
+    } else {
+        int grid = (N + 31) / 32;
+        if (M <= 16)      hy4_linear_decode_kernel<1, 4, 0><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out.data_ptr(), M, K, N);
+        else if (M <= 32) hy4_linear_decode_kernel<2, 4, 0><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out.data_ptr(), M, K, N);
+        else              hy4_linear_decode_kernel<3, 4, 0><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out.data_ptr(), M, K, N);
+    }
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
+
+void hy4_linear_decode_bf16(const at::Tensor& x, const at::Tensor& w, at::Tensor& out_bf16, const int force_bn) {
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_linear_decode_bf16: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)x.size(0), K = (int)x.size(1), N = (int)w.size(0);
+    if (!M) return;
+    TORCH_CHECK(M <= 48 && (K % 128 == 0) && (N % 16 == 0) && x.scalar_type() == at::kHalf && w.scalar_type() == at::kHalf && out_bf16.scalar_type() == at::kBFloat16,
+                "hy4_linear_decode_bf16: invalid shape/dtype");
+    const bool use_bn16 = (force_bn == 16) || (force_bn == 0 && N <= 4096);
+    if (use_bn16) {
+        int grid = (N + 15) / 16;
+        if (M <= 16)      hy4_linear_decode_kernel<1, 2, 1><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out_bf16.data_ptr(), M, K, N);
+        else if (M <= 32) hy4_linear_decode_kernel<2, 2, 1><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out_bf16.data_ptr(), M, K, N);
+        else              hy4_linear_decode_kernel<3, 2, 1><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out_bf16.data_ptr(), M, K, N);
+    } else {
+        int grid = (N + 31) / 32;
+        if (M <= 16)      hy4_linear_decode_kernel<1, 4, 1><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out_bf16.data_ptr(), M, K, N);
+        else if (M <= 32) hy4_linear_decode_kernel<2, 4, 1><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out_bf16.data_ptr(), M, K, N);
+        else              hy4_linear_decode_kernel<3, 4, 1><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), nullptr, out_bf16.data_ptr(), M, K, N);
+    }
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
+
+void hy4_linear_dual_decode_fp16(const at::Tensor& x, const at::Tensor& w1, const at::Tensor& w2, at::Tensor& out1, at::Tensor& out2) {
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_linear_dual_decode_fp16: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)x.size(0), K = (int)x.size(1), N1 = (int)w1.size(0), N2 = (int)w2.size(0);
+    if (!M) return;
+    TORCH_CHECK(M <= 48 && (K % 128 == 0) && (N1 % 32 == 0) && (N2 % 32 == 0), "hy4_linear_dual_decode_fp16: invalid shape");
+    int grid = (N1 + N2) / 32;
+    if (M <= 16)      hy4_linear_dual_decode_fp16_kernel<1><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w1.data_ptr(), (const half*)w2.data_ptr(), (half*)out1.data_ptr(), (half*)out2.data_ptr(), M, K, N1, N2);
+    else if (M <= 32) hy4_linear_dual_decode_fp16_kernel<2><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w1.data_ptr(), (const half*)w2.data_ptr(), (half*)out1.data_ptr(), (half*)out2.data_ptr(), M, K, N1, N2);
+    else              hy4_linear_dual_decode_fp16_kernel<3><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w1.data_ptr(), (const half*)w2.data_ptr(), (half*)out1.data_ptr(), (half*)out2.data_ptr(), M, K, N1, N2);
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
+
+void hy4_mlp_gu_silu_decode_fp16(const at::Tensor& x, const at::Tensor& w_gu, at::Tensor& out_act) {
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_mlp_gu_silu_decode_fp16: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)x.size(0), K = (int)x.size(1), I = (int)w_gu.size(0) / 2;
+    if (!M) return;
+    TORCH_CHECK(M <= 48 && (K % 128 == 0) && (I % 16 == 0), "hy4_mlp_gu_silu_decode_fp16: invalid shape");
+    int grid = I / 16;
+    if (M <= 16)      hy4_mlp_gu_silu_decode_kernel<1, false><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w_gu.data_ptr(), nullptr, (half*)out_act.data_ptr(), M, K, I, 0);
+    else if (M <= 32) hy4_mlp_gu_silu_decode_kernel<2, false><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w_gu.data_ptr(), nullptr, (half*)out_act.data_ptr(), M, K, I, 0);
+    else              hy4_mlp_gu_silu_decode_kernel<3, false><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w_gu.data_ptr(), nullptr, (half*)out_act.data_ptr(), M, K, I, 0);
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
+
+void hy4_dfly_corr_act_decode_fp16(const at::Tensor& e_norm, const at::Tensor& w_corr_e_gu, const at::Tensor& h_gu, at::Tensor& out_act) {
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_dfly_corr_act_decode_fp16: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(e_norm.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)e_norm.size(0), K = (int)e_norm.size(1), I = (int)w_corr_e_gu.size(0) / 2;
+    if (!M) return;
+    TORCH_CHECK(M <= 48 && (K % 128 == 0) && (I % 16 == 0), "hy4_dfly_corr_act_decode_fp16: invalid shape");
+    const int h_stride = (int)h_gu.stride(0);
+    int grid = I / 16;
+    if (M <= 16)      hy4_mlp_gu_silu_decode_kernel<1, true><<<grid, 128, 0, stream>>>((const half*)e_norm.data_ptr(), (const half*)w_corr_e_gu.data_ptr(), (const half*)h_gu.data_ptr(), (half*)out_act.data_ptr(), M, K, I, h_stride);
+    else if (M <= 32) hy4_mlp_gu_silu_decode_kernel<2, true><<<grid, 128, 0, stream>>>((const half*)e_norm.data_ptr(), (const half*)w_corr_e_gu.data_ptr(), (const half*)h_gu.data_ptr(), (half*)out_act.data_ptr(), M, K, I, h_stride);
+    else              hy4_mlp_gu_silu_decode_kernel<3, true><<<grid, 128, 0, stream>>>((const half*)e_norm.data_ptr(), (const half*)w_corr_e_gu.data_ptr(), (const half*)h_gu.data_ptr(), (half*)out_act.data_ptr(), M, K, I, h_stride);
+    cuda_check(cudaPeekAtLastError());
+#endif
+}
+
+void hy4_linear_add_f32_decode(const at::Tensor& x, const at::Tensor& w, const at::Tensor& residual_fp16, at::Tensor& out_f32) {
+#if defined(USE_ROCM)
+    TORCH_CHECK(false, "hy4_linear_add_f32_decode: CUDA only");
+#else
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)x.size(0), K = (int)x.size(1), N = (int)w.size(0);
+    if (!M) return;
+    TORCH_CHECK(M <= 48 && (K % 128 == 0) && (N % 16 == 0) && residual_fp16.scalar_type() == at::kHalf && out_f32.scalar_type() == at::kFloat,
+                "hy4_linear_add_f32_decode: invalid shape/dtype");
+    int grid = (N + 15) / 16;
+    if (M <= 16)      hy4_linear_decode_kernel<1, 2, 2><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), (const half*)residual_fp16.data_ptr(), out_f32.data_ptr(), M, K, N);
+    else if (M <= 32) hy4_linear_decode_kernel<2, 2, 2><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), (const half*)residual_fp16.data_ptr(), out_f32.data_ptr(), M, K, N);
+    else              hy4_linear_decode_kernel<3, 2, 2><<<grid, 128, 0, stream>>>((const half*)x.data_ptr(), (const half*)w.data_ptr(), (const half*)residual_fp16.data_ptr(), out_f32.data_ptr(), M, K, N);
+    cuda_check(cudaPeekAtLastError());
+#endif
+}

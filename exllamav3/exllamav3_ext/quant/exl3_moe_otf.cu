@@ -1028,6 +1028,7 @@ void exl3_moe_otf_dec_sort_zero_kernel(
     float* __restrict__ out_f32,
     int32_t* __restrict__ token_sorted,
     half* __restrict__ weight_sorted,
+    int16_t* __restrict__ exp_sorted,
     int* __restrict__ tile_ws,
     const int A,
     const int bsz,
@@ -1134,8 +1135,12 @@ void exl3_moe_otf_dec_sort_zero_kernel(
             int pos = atomicAdd(&sh_cur[(int)e], 1);
             token_sorted[pos] = i / topk;
             weight_sorted[pos] = flat_rw[i];
+            exp_sorted[pos] = (int16_t)e;
         }
     }
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
 }
 
 __global__ __launch_bounds__(256, 4)
@@ -1146,36 +1151,34 @@ void exl3_moe_otf_dec_gather_had_kernel(
     const half** __restrict__ gate_suh,
     const half** __restrict__ up_suh,
     const int32_t* __restrict__ token_sorted,
+    const int16_t* __restrict__ exp_sorted,
     const int* __restrict__ tile_ws,
     const int hidden_dim
 )
 {
-    const int total_m_tiles = tile_ws[0];
-    const int* tiles = tile_ws + 4;
-    const int warp_id = threadIdx.x >> 5;
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+    const int total_live = tile_ws[1];
     const int warps_per_token = hidden_dim >> 7;
+    const int total_w = total_live * warps_per_token;
+    const int warp_global = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int stride_w = gridDim.x * 8;
 
-    for (int tid = blockIdx.x; tid < total_m_tiles; tid += gridDim.x)
+    for (int w = warp_global; w < total_w; w += stride_w)
     {
-        const int e = tiles[3 * tid + 0];
-        const int row_base = tiles[3 * tid + 1];
-        const int m_len = tiles[3 * tid + 2];
-        const half* g_suh = gate_suh[e];
-        const half* u_suh = up_suh[e];
-        const int total_w = m_len * warps_per_token;
-
-        for (int w = warp_id; w < total_w; w += 8)
-        {
-            const int lr = w / warps_per_token;
-            const int chunk = w % warps_per_token;
-            const int row = row_base + lr;
-            const int tok = token_sorted[row];
-            const half* in_ptr = hidden_state + (size_t)tok * hidden_dim + chunk * 128;
-            const size_t out_off = (size_t)row * hidden_dim + chunk * 128;
-            had_hf_r_128_inner<true, false>(in_ptr, temp_state_g + out_off, g_suh + chunk * 128, 0.088388347648f);
-            had_hf_r_128_inner<true, false>(in_ptr, temp_state_u + out_off, u_suh + chunk * 128, 0.088388347648f);
-        }
+        const int row = w / warps_per_token;
+        const int chunk = w % warps_per_token;
+        const int tok = token_sorted[row];
+        const int e = (int)exp_sorted[row];
+        const half* in_ptr = hidden_state + (size_t)tok * hidden_dim + chunk * 128;
+        const size_t out_off = (size_t)row * hidden_dim + chunk * 128;
+        had_hf_r_128_inner<true, false>(in_ptr, temp_state_g + out_off, gate_suh[e] + chunk * 128, 0.088388347648f);
+        had_hf_r_128_inner<true, false>(in_ptr, temp_state_u + out_off, up_suh[e] + chunk * 128, 0.088388347648f);
     }
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
 }
 
 template <int bits, int cb>
@@ -1241,6 +1244,9 @@ void exl3_moe_otf_dec_gu_fused_kernel(
     const int4* Ag_i4 = reinterpret_cast<const int4*>(Ag_all);
     const int4* Au_i4 = reinterpret_cast<const int4*>(Au_all);
 
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
     for (int tid = blockIdx.x; tid < total_tiles; tid += gridDim.x)
     {
         const int mt = tid / tiles_n;
@@ -1352,6 +1358,9 @@ void exl3_moe_otf_dec_gu_fused_kernel(
         }
         __syncthreads();
     }
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
 }
 
 template <int bits, int cb>
@@ -1512,28 +1521,70 @@ static void launch_otf_decode_k(
     int64_t tok_ints = (A + 3) & ~3LL;
     half* weight_sorted = reinterpret_cast<half*>(token_sorted + tok_ints);
     int64_t w_ints = (((A + 1) / 2) + 3) & ~3LL;
-    int* tile_ws = token_sorted + tok_ints + w_ints;
+    int16_t* exp_sorted = reinterpret_cast<int16_t*>(token_sorted + tok_ints + w_ints);
+    int64_t e_ints = (((A + 1) / 2) + 3) & ~3LL;
+    int* tile_ws = token_sorted + tok_ints + w_ints + e_ints;
 
     constexpr int SMEM_GU   = MAX(8192, 3 * (2 * 16 * 32 * 2 + 2 * 16 * (16 * bits) * 2));
     constexpr int SMEM_DOWN = MAX(8192, 3 * (16 * 32 * 2 + 16 * (16 * bits) * 2));
+    const bool use_pdl = (DevCtx::instance().get_cc(device) >= CC_HOPPER);
 
     // 1. Single-block sort + out_f32 zero + BM=16 tile builder (~2.5 us)
     exl3_moe_otf_dec_sort_zero_kernel<<<1, 512, 0, stream>>>(
-        flat_e, flat_rw, out_f32, token_sorted, weight_sorted, tile_ws,
+        flat_e, flat_rw, out_f32, token_sorted, weight_sorted, exp_sorted, tile_ws,
         A, bsz, topk, num_experts, hidden_dim
     );
 
-    // 2. Gather + input Hadamard (gate & up)
-    exl3_moe_otf_dec_gather_had_kernel<<<num_sms * 2, 256, 0, stream>>>(
-        hidden_state, temp_state_g, temp_state_u, g_suh, u_suh,
-        token_sorted, tile_ws, hidden_dim
-    );
+    // 2. Row-chunk-parallel Gather + input Hadamard (gate & up, PDL-chained)
+    if (use_pdl)
+    {
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3(num_sms * 4);
+        cfg.blockDim = dim3(256);
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = stream;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        int hd = hidden_dim;
+        void* args[] = { &hidden_state, &temp_state_g, &temp_state_u, &g_suh, &u_suh, &token_sorted, &exp_sorted, &tile_ws, &hd };
+        cuda_check(cudaLaunchKernelExC(&cfg, (const void*)exl3_moe_otf_dec_gather_had_kernel, args));
+    }
+    else
+    {
+        exl3_moe_otf_dec_gather_had_kernel<<<num_sms * 4, 256, 0, stream>>>(
+            hidden_state, temp_state_g, temp_state_u, g_suh, u_suh,
+            token_sorted, exp_sorted, tile_ws, hidden_dim
+        );
+    }
 
-    // 3. Fused Gate + Up + SwiGLU + Had_d (BM=16, BN=128)
-    exl3_moe_otf_dec_gu_fused_kernel<bits, cb><<<num_sms * 3, 256, SMEM_GU, stream>>>(
-        temp_state_g, temp_state_u, g_tr, u_tr, temp_inter_g, tile_ws,
-        hidden_dim, inter_dim, g_svh, u_svh, d_suh, act_limit, act_function
-    );
+    // 3. Fused Gate + Up + SwiGLU + Had_d (BM=16, BN=128, PDL-chained)
+    if (use_pdl)
+    {
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3(num_sms * 3);
+        cfg.blockDim = dim3(256);
+        cfg.dynamicSmemBytes = SMEM_GU;
+        cfg.stream = stream;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        int sk = hidden_dim, sn = inter_dim, af = act_function;
+        float al = act_limit;
+        void* args[] = { &temp_state_g, &temp_state_u, &g_tr, &u_tr, &temp_inter_g, &tile_ws, &sk, &sn, &g_svh, &u_svh, &d_suh, &al, &af };
+        cuda_check(cudaLaunchKernelExC(&cfg, (const void*)exl3_moe_otf_dec_gu_fused_kernel<bits, cb>, args));
+    }
+    else
+    {
+        exl3_moe_otf_dec_gu_fused_kernel<bits, cb><<<num_sms * 3, 256, SMEM_GU, stream>>>(
+            temp_state_g, temp_state_u, g_tr, u_tr, temp_inter_g, tile_ws,
+            hidden_dim, inter_dim, g_svh, u_svh, d_suh, act_limit, act_function
+        );
+    }
 
     // 4. Down + direct atomicAdd into out_f32 (BM=16, BN=128, PDL-launched on Hopper/Blackwell!)
     if (DevCtx::instance().get_cc(device) >= CC_HOPPER)
