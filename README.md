@@ -6,7 +6,7 @@
 [Installation](#installation) · [Supported models](#architecture-support) · [Examples](#examples) · [Quantization](#exl3-quantization) · [Community](#community)
 
 > [!NOTE]
-> **Hy4-flash SM120 Wave 10 Fork:** This fork adds 100% lossless SM120 (Blackwell) CUDA kernels for [`EspenJD/Hy4-flash-EXL3-5.66bpw`](https://huggingface.co/EspenJD/Hy4-flash-EXL3-5.66bpw) — grouped-expert on-the-fly EXL3 MoE prefill/decode (`exl3_moe_otf`, `exl3_moe_heavy`), fused FP32 iHC, fused MoE dense decode, `BN=32` TC decode GEMMs, and Split-K CUDA MLA decode (`hy4_flash_decode`, `hy4_flash_mla`) — used by [`EspenJD/hyperflare-recipes`](https://github.com/EspenJD/hyperflare-recipes) and [`EspenJD/hyperflare-inference`](https://github.com/EspenJD/hyperflare-inference).
+> **Hy4-flash SM120 Wave 10 Fork:** This fork adds 100% lossless SM120 (Blackwell) CUDA kernels for [`EspenJD/Hy4-flash-EXL3-5.66bpw`](https://huggingface.co/EspenJD/Hy4-flash-EXL3-5.66bpw) — grouped-expert on-the-fly EXL3 MoE prefill/decode (`exl3_moe_otf`, `exl3_moe_heavy`), fused FP32 iHC, fused MoE dense decode, `BN=32` TC decode GEMMs, and Split-K CUDA MLA decode (`hy4_flash_decode`, `hy4_flash_mla`) — used by [`EspenJD/hyperflare-recipes`](https://github.com/EspenJD/hyperflare-recipes) and [`EspenJD/hyperflare-inference`](https://github.com/EspenJD/hyperflare-inference) (precompiled inside [`EspenJD/Hy4-flash-EXL3-5.66bpw-FLARE`](https://huggingface.co/EspenJD/Hy4-flash-EXL3-5.66bpw-FLARE) `--revision gb202-tp2`).
 >
 > **Install the CUDA extension (SM120 / Blackwell, inside your Python 3.12 + PyTorch CUDA venv):**
 > ```sh
